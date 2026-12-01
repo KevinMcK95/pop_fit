@@ -250,6 +250,39 @@ _TAP_PRIMARY_BUDGET = 300
 TAP_FAILOVER = True
 VERIFY_ROW_COUNT = True    # results >= 1000 rows are checked against COUNT(*) of the same query
 LAST_TAP_SERVER = {}
+# Portable build (2026-12-01): the Heidelberg ASYNC queue hung (5-row jobs > 300 s, repeatedly on 12-01) while its SYNC
+# endpoint answered in < 1 s.  Heidelberg queries therefore POST to <url>/sync (REQUEST=doQuery, FORMAT=votable,
+# MAXREC=GAIA_MAXREC) and the VOTable reply is read with astropy exactly as astroquery reads async results
+# (Table.read(format='votable', use_names_over_ids=False) + astroquery's unit correction), so the cached catalogues are
+# the same.  Unchanged: the exact-limit refusal, the COUNT(*) row check, the retries, the wall-clock cap and the mirror
+# failover.  A DaCHS QUERY_STATUS OVERFLOW (truncated result) or ERROR, and any non-VOTable reply, is an error (no
+# partial data).  POPFIT_TAP_ASYNC=1 restores the async jobs (the frozen behaviour).
+TAP_SYNC_SERVERS = frozenset() if os.environ.get('POPFIT_TAP_ASYNC') == '1' else frozenset({'heidelberg'})
+
+
+def _tap_sync_votable(url, query, timeout):
+    """One synchronous TAP query (POST doQuery) on *url*; returns an astropy Table.  Truncation / error = exception."""
+    import io, re, urllib.request, urllib.parse
+    from astropy.table import Table
+    from astroquery.utils.tap.xmlparser import utils as _aq_utils
+    body = urllib.parse.urlencode(dict(REQUEST='doQuery', LANG='ADQL', FORMAT='votable', MAXREC=str(GAIA_MAXREC),
+                                       QUERY=query)).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=timeout) as r:
+        raw = r.read()
+    head = raw[:4096].lstrip()
+    if not (head.startswith(b'<?xml') or head.startswith(b'<VOTABLE')):
+        raise RuntimeError(f'sync TAP reply is not a VOTable: {raw[:200]!r}')
+    status = [m.group(1).decode() for m in
+              re.finditer(rb'<INFO[^>]*name="QUERY_STATUS"[^>]*value="([A-Za-z]+)"', raw)]
+    status += [m.group(1).decode() for m in
+               re.finditer(rb'<INFO[^>]*value="([A-Za-z]+)"[^>]*name="QUERY_STATUS"', raw)]
+    if 'ERROR' in status:
+        raise RuntimeError(f'sync TAP query rejected (QUERY_STATUS ERROR): {raw[:600]!r}')
+    if 'OVERFLOW' in status:
+        raise RuntimeError(f'sync TAP result OVERFLOW at MAXREC={GAIA_MAXREC}: refusing a truncated catalogue')
+    tbl = Table.read(io.BytesIO(raw), format='votable', use_names_over_ids=False)
+    _aq_utils.modify_unrecognized_table_units(tbl)
+    return tbl
 
 
 def _run_gaia_tap(query, tap_server=None, what='Gaia query'):
@@ -303,6 +336,8 @@ def _run_gaia_tap_on(query, server, what='Gaia query', budget=None):
             from astroquery.gaia import Gaia
             Gaia.ROW_LIMIT = -1
             job = Gaia.launch_job_async(query, dump_to_file=False, verbose=False)
+        elif server in TAP_SYNC_SERVERS:
+            return _tap_sync_votable(GAIA_TAP_URLS[server].rstrip('/') + '/sync', query, _TAP_TIMEOUT)
         else:
             from astroquery.utils.tap.core import TapPlus
             job = TapPlus(url=GAIA_TAP_URLS[server], verbose=False).launch_job_async(
