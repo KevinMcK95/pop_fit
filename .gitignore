@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+# fit outputs (written to ./gal_fitting_results/<field>/ of the working directory) and Gaia cone caches
+gal_fitting_results/
+*.csv.gz
+*.nc
+# data bundle (NOT in git: unpack popfit_data_dr3.tar.gz outside the repository and set POPFIT_DATA)
+popfit_data_dr3/
+milliquas.fits
+*.npy
+*.npz
+*.pkl
+*.parquet
+# never commit credentials or systematics-model parameters
+.casjobs*
+*credentials*
+.env
+systematics_models/

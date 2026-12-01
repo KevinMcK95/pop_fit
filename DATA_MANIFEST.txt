@@ -1,0 +1,31 @@
+DATA_MANIFEST.txt -- popfit_data_dr3 (data bundle for pop_fit tag dr3-v14p-portable; built 2026-12-01)
+
+Unpack anywhere and set   export POPFIT_DATA=/path/to/popfit_data_dr3
+Every path below is relative to $POPFIT_DATA.  The code resolves them in config.py (popfit_data_path); an unset
+POPFIT_DATA or a missing file is a hard error where the file is first needed (no fallback).
+Contents: ONLY what a no-systematics DR3 fit (RUN_RECIPES.md recipe A) reads at runtime, plus the two CMD templates
+of the --cmd-member mixture option.  No fitted systematics models, no GetGaia catalogues, no credentials, no Gaia
+cone downloads (fit.py downloads its own cones; see README_INSTALL.md).
+
+file | bytes | sha256 | source / licence | code path
+-----|-------|--------|------------------|----------
+lvd/comb_all.csv | 838041 | 31736876e1e162abe70cfb79514d5fab01f016afe189138208116ae623c81987 | Local Volume Database (Pace 2024; github.com/apace7/local_volume_database, CC0 1.0), data/comb_all.csv of the local build at commit 640faec (file dated 2026-10-09) = the file production read | config.LVD_CATALOG_PATH (data.load_lvd_catalog: field centre / structure / distance / PM priors; fit.py LVD look-ups) and config.LVD_COMB_PATH (joint.find_neighbours: neighbour classes; fit.py). Every run.
+baumgardt/combined_table.txt | 49192 | 783099d2ed825991b41d0c5f0c08d4ddf462b3b64e69984988aabd155c9ed7cc | H. Baumgardt's Galactic GC database (people.smp.uq.edu.au/HolgerBaumgardt/globular/, combined_table.txt, downloaded 2026-10-01; public, no licence stated; cite Baumgardt & Hilker 2018, Vasiliev & Baumgardt 2021) | config.BAUMGARDT_TABLE (data.baumgardt_row: GC tidal radius for the cluster background region and cone radius). Every run (look-up by position).
+milliquas.fits | 165545280 | d3fdec62e91ab4aaa39daead60f19cf10b668238db83501e6142db17fcfdb807 | MILLIQUAS (Flesch 2023, quasars.org/milliquas.htm; public), 1,021,800 rows; byte-identical to dev_1123/src_v14p_dev/milliquas.fits | config.MILLIQUAS_PATH (data.crossmatch_milliquas: confirmed-QSO flag). Runs with --qso-correction (recipes A and B).
+gaiadr3_agn_cross_id_source_ids.npy | 12913512 | f8e0f4febed15e4030311774ee0d41ca8adfbe093b3f2e3c7df8bca29efbe180 | all 1,614,173 source_id of gaiadr3.agn_cross_id (Gaia-CRF3), int64, built 2026-09-30 from the Heidelberg TAP (ESA Gaia DR3, public; CC BY-SA 3.0 IGO) | config.CRF3_IDS_PATH (data.crf3_flags: high-purity QSO flag of the joint likelihood, --flag-model cmd default). Every joint-likelihood run.
+templates/gc_own_wide_1124.csv | 12397301 | 80feac77207a39dfd52a1475f2b92e505ce2e426dcc2ec6eecbaa18a83ee5ab2 | our own GC CMD template (dev_1123/agents_1124/cmd/tpl_own/gc_own_wide.csv; members from our own Gaia DR3 pop fits, no VB21 membership lists; user-approved 11-24) | fit.py --mix-gc-csv default (templates.target_component_densities). Only --cmd-member mixture (not used by recipes A / B).
+templates/smc_template.csv | 55699303 | 285768d71f58485e803129c9e085535519cbf58ea1eae6f531dcb4fa9764159f | our own SMC component template (pop_fit_review/templates/build_component_templates.py from a Gaia DR3 SMC cone; 11-09) | fit.py --mix-smc-csv default. Only --cmd-member mixture.
+templates/ebv_cache.json | 10347 | 99c0d5aa841aba9ef152fe19055a50417990ebcc123c8cd96b4eaf7aa4f7b8d5 | cache of Schlafly & Finkbeiner (2011) E(B-V) values from the IRSA dust service (367 positions), copy of pop_fit_review/templates/ebv_cache.json 2026-12-01 | templates.irsa_ebv via fit.py (dirname of --mix-gc-csv / --template-csv); --cmd-member template / mixture only.  READ AND WRITTEN: new positions are queried from IRSA and appended.
+
+In the REPOSITORY, not here: rotation_galaxy_params_lg.json (14,758 bytes, sha256 8206ff4f210966c425dd80b84b466db162bbaaab205b6171bca176271ba6a9e9;
+tilted-ring tables of NGC 55 / 300 / 3109 / M31 / M33, --rotation only).  rotation.py reads the copy next to it.
+
+NOT included (and why):
+- systematics_models/ (qso_sys_model_dr3.npz, gaia_dr3_kernel_v3*.json / v3j2cand params, gaia_dr3_sys_kernel_crf3*.json,
+  crf3_qso_resid_dr3.parquet, mw_mdn_sky_K8_H128.pkl): fitted systematics models, deliberately not distributed.  The code
+  looks for them in $POPFIT_DATA/systematics_models/ (recipe B, --gaia-model v3, --gp-systematics, --qso-sys fixed|prior,
+  --mw-model mdn); their absence is a hard error only when one of those options is used.
+- hr24/clusters.parquet (Hunt & Reffert 2024, A&A 686, A42; 3.9 MB): read only by decontam.site_check (--bg-decontam
+  control), which neither recipe uses.  To use that option, download the HR24 cluster table (CDS J/A+A/686/A42, or the
+  authors' Zenodo release, parquet/clusters.parquet) to $POPFIT_DATA/hr24/clusters.parquet.
+- GetGaia catalogues (not redistributable), credentials, cached Gaia cones.
