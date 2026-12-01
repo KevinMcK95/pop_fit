@@ -57,6 +57,7 @@ import xarray as xr
 from datetime import datetime, timezone
 
 # ── local modules ──────────────────────────────────────────────────────────
+from config import popfit_data_path as _popfit_data_path   # portable build: $POPFIT_DATA paths
 from config import (JOINT_MAX_SOURCES_DEFAULT, N_CLUSTERS, GAIA_BG_SPATIAL_THRESHOLD, GAIA_BG_MIN_STARS, MILLIQUAS_PATH,
                     GAIA_BG_MIN_THRESHOLD, DEFAULT_BG_MODEL, DEFAULT_BG_MAG_BINS)
 from data import (load_lvd_catalog, load_gaia_data, get_radec_center,
@@ -170,9 +171,9 @@ def parse_args():
                         'the rest 0.3 -> prior mean 5 %% each, sparse)')
     # src_v7 (user-approved 11-24, test passed 11-25 03:22): default = our own GC template (no VB21 membership lists);
     # src_v6_dmerr default was templates/gc_template_metalpoor_comp.csv (VB21-built)
-    p.add_argument('--mix-gc-csv', default='/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_review/templates/gc_own_wide_1124.csv',
+    p.add_argument('--mix-gc-csv', default=_popfit_data_path('templates/gc_own_wide_1124.csv', must_exist=False),
                    help='GC component template (default: own template gc_own_wide_1124.csv)')
-    p.add_argument('--mix-smc-csv', default='/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_review/templates/smc_template.csv',
+    p.add_argument('--mix-smc-csv', default=_popfit_data_path('templates/smc_template.csv', must_exist=False),
                    help='SMC component template (build_component_templates.py)')
     p.add_argument('--cmd-background', choices=['all', 'pm-matched'], default='all',
                    help='Background CMD training set: all outer stars (original), or only '

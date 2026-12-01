@@ -1,26 +1,62 @@
 import os
 import numpy as np
 
-# --- Hardcoded data paths ---
+# --- Data paths (portable build dr3-v14p-portable, 2026-12-01) ---
+# Every external data file is resolved from the environment variable POPFIT_DATA (root of the unpacked data
+# bundle popfit_data_dr3.tar.gz; DATA_MANIFEST.txt lists its files) when the name is first used
+# (`from config import X` or config.X).  An unset POPFIT_DATA, or a missing file, is a hard error at that point;
+# nothing falls back.  The files of the systematics models (QSO_SYS_PATH, MW_MDN_PATH; gaia_v3 / gp_sys /
+# gaia_sys kernels) are NOT in the bundle: they resolve to $POPFIT_DATA/systematics_models/ and are checked
+# where they are opened (their defaults can be overridden on the command line).
 # Fields: any LVD key or name works (data.lvd_key_for); LVD_TRANSLATION below is only an alias table for
 # legacy short names.
-LVD_CATALOG_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/local_volume_database/data/comb_all.csv'   # dwarfs + star clusters (superset of dwarf_all.csv)
-# Baumgardt et al. MW globular-cluster parameter table (people.smp.uq.edu.au/HolgerBaumgardt/globular/,
-# combined_table.txt, downloaded 2026-10-01): tidal radius r_t for the cluster background region.
-# QSO-calibrated all-sky systematics model (qso_sys.py; built by pop_fit_review/kernel/qsosys_build.py)
-QSO_SYS_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/qso_sys_model_dr3.npz'
-BAUMGARDT_TABLE = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/baumgardt/combined_table.txt'
+
+
+def popfit_data_path(rel, must_exist=True, env='POPFIT_DATA'):
+    """Absolute path of *rel* inside the data bundle ($POPFIT_DATA).  Unset variable = hard error;
+    must_exist: a missing file is a hard error too."""
+    root = os.environ.get(env)
+    if not root:
+        raise RuntimeError(f'environment variable {env} is not set: it must point at the pop_fit data bundle root '
+                           f'(needed for {rel}; see README_INSTALL.md)')
+    path = os.path.join(os.path.abspath(os.path.expanduser(root)), rel)
+    if must_exist and not os.path.exists(path):
+        raise FileNotFoundError(f'{path} not found (${env}/{rel}); no fallback - see DATA_MANIFEST.txt')
+    return path
+
+
+# name: (path relative to $POPFIT_DATA, file must exist when the name is resolved)
+_DATA_FILES = {
+    # Local Volume Database comb_all.csv: dwarfs + star clusters (superset of dwarf_all.csv)
+    'LVD_CATALOG_PATH': ('lvd/comb_all.csv', True),
+    # same file: neighbour search
+    'LVD_COMB_PATH':    ('lvd/comb_all.csv', True),
+    # Baumgardt et al. MW globular-cluster parameter table (people.smp.uq.edu.au/HolgerBaumgardt/globular/,
+    # combined_table.txt, downloaded 2026-10-01): tidal radius r_t for the cluster background region.
+    'BAUMGARDT_TABLE':  ('baumgardt/combined_table.txt', True),
+    # MILLIQUAS FITS file (https://www.quasars.org/milliquas.htm); was next to this file in the frozen source.
+    'MILLIQUAS_PATH':   ('milliquas.fits', True),
+    # All-sky Gaia DR3 CRF3 source_ids (gaiadr3.agn_cross_id, 1.61M), int64 .npy; built once from the Heidelberg TAP.
+    'CRF3_IDS_PATH':    ('gaiadr3_agn_cross_id_source_ids.npy', True),
+    # QSO-calibrated all-sky systematics model (qso_sys.py; built by pop_fit_review/kernel/qsosys_build.py).  NOT shipped.
+    'QSO_SYS_PATH':     ('systematics_models/qso_sys_model_dr3.npz', False),
+    # sky-wide MW astrometry MDN (--mw-model mdn).  NOT shipped.
+    'MW_MDN_PATH':      ('systematics_models/mw_mdn_sky_K8_H128.pkl', False),
+}
+
+
+def __getattr__(name):
+    if name in _DATA_FILES:
+        rel, must_exist = _DATA_FILES[name]
+        return popfit_data_path(rel, must_exist=must_exist)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
 CLUSTER_BG_RT_FACTOR   = 1.1   # cluster background region: r >= max(7 r_h, 1.1 r_t)
 CLUSTER_CONE_RT_FACTOR = 1.3   # cluster cone radius: max(8 r_h, 1.3 r_t), capped at GAIA_MAX_RADIUS_DEG
-LVD_COMB_PATH    = '/home/jupyter-kmckinnon/data_bootes/bp3m/local_volume_database/data/comb_all.csv'   # dwarfs + star clusters (neighbour search)
-GAIA_DATA_PATH   = '/home/jupyter-kmckinnon/data_bootes/bp3m/GaiaHub_results/'
-# MILLIQUAS FITS file — expected in the same directory as this config file.
-# Download from https://www.quasars.org/milliquas.htm
-MILLIQUAS_PATH   = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'milliquas.fits')
-# All-sky Gaia DR3 CRF3 source_ids (gaiadr3.agn_cross_id, 1.61M), int64 .npy; built once from
-# the Heidelberg TAP.  If missing, the CRF3 sources in the cone are queried directly.
-MW_MDN_PATH      = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/mw_mdn_sky_K8_H128.pkl'   # sky-wide MW astrometry MDN (--mw-model mdn)
-CRF3_IDS_PATH    = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/gaiadr3_agn_cross_id_source_ids.npy'
+# Legacy GaiaHub catalogue directory: imported by data.py but not used by any code path (the old fallback to it was
+# removed before v14p).  Optional POPFIT_GAIA_CACHE, None when unset.
+GAIA_DATA_PATH   = os.environ.get('POPFIT_GAIA_CACHE')
 
 # --- Gaia systematic error budget (Vasiliev & Baumgardt 2021) ---
 PARALLAX_SYS_ERR  = 0.011   # mas

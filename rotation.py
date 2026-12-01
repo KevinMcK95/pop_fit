@@ -19,10 +19,12 @@ TODO (deferred by the user, 2026-10-01): replace the constant f by Jeans asymmet
     v_*² = v_gas² − σ_R² [−d ln(ν σ_R²)/d ln R − (1 − σ_φ²/σ_R²)], with σ_R from the fitted
     intrinsic dispersion — radius-dependent, physical lag instead of a free ratio.
 """
-import json
+import json, os
 import numpy as np
 
-PARAMS_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_review/dev_1123/src/rotation_galaxy_params_lg.json'   # dev_1123: byte copy of pop_fit_dev_lg's (= pop_fit_data's + m31, m33, 11-12)
+# portable build: the repository's own copy (sha256 8206ff4f..., byte-identical to the dev_1123/src file the frozen code read;
+# = pop_fit_dev_lg's = pop_fit_data's + m31, m33, 11-12)
+PARAMS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rotation_galaxy_params_lg.json')
 KAPPA = 4.74047
 ARCSEC2KPC = 4.84814e-6
 DEG = np.pi / 180.0

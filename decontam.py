@@ -148,9 +148,11 @@ def estimate(ann, ctrl, pm0, k=40, chi2_far=25.0, chi2_side=400.0, sd_prior=0.1,
 #   b-mirror  (l, -b):  mu_l same, mu_b flipped        l-mirror (-l, b): mu_l same, mu_b flipped        lb-mirror (-l, -b): no change
 # (U_sun breaks the l-mirror at ~4-5 % of the reflex, W_sun the b-mirror at ~3 %; bar / warp / extinction: the transfer function).
 FLIP_MUB = {'b-mirror': True, 'l-mirror': True, 'lb-mirror': False, 'direct': False, 'outer': False}   # outer = the field's own outermost ring
-HR24_PATH = ('/home/jupyter-kmckinnon/data_bootes/bp3m/other_data/Hunt_OCC/HR24_catalogue/2024 Hunt & Reffert - Star Cluster Catalogue/'
-             'parquet/clusters.parquet')
-BAUMGARDT_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/baumgardt/combined_table.txt'
+# portable build: $POPFIT_DATA paths (config.popfit_data_path); HR24 clusters.parquet is NOT in the data bundle (only
+# --bg-decontam control needs it; site_check() stops with a hard error when it is missing)
+from config import popfit_data_path as _popfit_data_path
+HR24_PATH = _popfit_data_path('hr24/clusters.parquet', must_exist=False)
+BAUMGARDT_PATH = _popfit_data_path('baumgardt/combined_table.txt', must_exist=False)
 
 
 def site_check(ra, dec, R, kind, k_rh=3.0):

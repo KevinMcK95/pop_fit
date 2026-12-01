@@ -64,7 +64,8 @@ def plx_mag_factor(g):
 #         PM  k_c(θ) = A_c/(1+θ/0.3°) + B_c exp(−θ/θ1_c) at G = 20, a_c(G) = exp[β_c (G−20)],
 #             G clipped to [18.5, 21] (QSO support: bin medians 18.8–20.7 — no extrapolation);
 #         ϖ   VB21 form refitted, with the VB21 magnitude factor.
-CRF3_KERNEL_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/gaia_dr3_sys_kernel_crf3.json'
+from config import popfit_data_path   # portable build: $POPFIT_DATA/systematics_models/ (NOT shipped)
+CRF3_KERNEL_PATH = popfit_data_path('systematics_models/gaia_dr3_sys_kernel_crf3.json', must_exist=False)
 CRF3_G_RANGE = (18.5, 21.0)
 
 
@@ -206,7 +207,7 @@ def build_gp_sys(center, extent_deg, star_ra, star_dec, star_g, q_ra, q_dec, q_r
 # field partly correlated with the faint QSO-constrained nodes, with that uncertainty carried
 # by the shared latent values.  Parallax: one magnitude node (ρ = 1), crf3 parallax kernel.
 # =========================================================================================
-CRF3G_KERNEL_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/gaia_dr3_sys_kernel_crf3g.json'
+CRF3G_KERNEL_PATH = popfit_data_path('systematics_models/gaia_dr3_sys_kernel_crf3g.json', must_exist=False)
 G_NODES = np.array([16.5, 18.5, 19.5, 20.25, 21.0])
 
 

@@ -17,7 +17,7 @@ average over many stars (e.g. a bulk PM) use group_covariance(), never sig/sqrt(
 as exact (its fit uncertainty is << the GP term).
 
 Python:
-    import sys; sys.path.insert(0, '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_dev')
+    import sys; sys.path.insert(0, '/path/to/this/repository')
     from gaia_sys import GaiaSysModel
     m = GaiaSysModel()                                    # v2 kernel, default qso_sys + QSO file
     out = m.apply(gaia_df)                                # Gaia column names in, *_corr / *_sys_sig columns out
@@ -33,12 +33,13 @@ import os, sys, glob, time
 import numpy as np, pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gp_sys as GP, qso_sys as QS
-from config import QSO_SYS_PATH
+from config import QSO_SYS_PATH, popfit_data_path
 
-DATA = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/'
+# portable build: systematics-model files under $POPFIT_DATA/systematics_models/ (NOT in the data bundle)
+DATA = popfit_data_path('systematics_models', must_exist=False) + '/'
 KERNEL_V2 = DATA + 'gaia_dr3_sys_kernel_crf3g_v2.json'
 QSO_FILE = DATA + 'crf3_qso_resid_dr3.parquet'
-CHUNKS = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_review/kernel/chunks/crf3_*.csv.gz'
+CHUNKS = popfit_data_path('systematics_models/kernel_chunks', must_exist=False) + '/crf3_*.csv.gz'
 DEG = np.pi / 180
 
 

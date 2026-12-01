@@ -25,8 +25,9 @@ Per source (production-corrected astrometry: L21, 6p conditioning, qso_sys; pop_
 """
 import json
 import numpy as np
+from config import popfit_data_path
 
-DEFAULT_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/gaia_dr3_kernel_v3.json'
+DEFAULT_PATH = popfit_data_path('systematics_models/gaia_dr3_kernel_v3.json', must_exist=False)   # portable build; NOT shipped
 PERM = [1, 2, 0]           # pop_fit component j = calibration component PERM[j]  (calibration order plx, pmra, pmdec)
 DEG = np.pi / 180
 
