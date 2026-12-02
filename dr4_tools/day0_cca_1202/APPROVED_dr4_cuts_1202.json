@@ -1,0 +1,46 @@
+{
+ "_status": "APPROVED by the user 2026-12-02: astrometric / galaxy / QSO cuts ~07:55 ET; C* (cstar_*) ~09:55 ET (\"your C* work looks good, so let's move ahead with pass 0\").",
+ "_row_selection": "astro_pipeline = 3 & astrometric_params = 95 & quality_flag = 0, then Hernandez+26 Eq. 44 (N_vpu >= 9 & sigma5d_max < 1.2 gamma4(G)); --exclude-nss drops non_single_star bits 1|2|4",
+ "_not_cut_logged": "unreliable_astrometry, blended, sea_env_flag, non_single_star bit 8",
+ "ruwe_max": null,
+ "aen_column": "astrometric_gof_al",
+ "aen_max": 3.0,
+ "ipd_multi_max": 10,
+ "galaxy_prob_max": 0.5,
+ "qso_ruwe_max": null,
+ "qso_ipd_gof_max": 0.2,
+ "qso_gof_al_max": 3.0,
+ "cstar_nsigma": 3.0,
+ "cstar_poly": {
+  "edges": [
+   0.5,
+   4.0
+  ],
+  "mid": [
+   1.2356510800038256,
+   0.019437339362144132,
+   0.06745485254533212,
+   -0.008846632132390807
+  ],
+  "blue": [
+   1.2263072296299895,
+   0.039268135054464116,
+   0.06074534658984145
+  ],
+  "red": [
+   1.2545513414510863,
+   0.14298557006340457
+  ]
+ },
+ "cstar_sigma": [
+  0.0038673742505505554,
+  8.214197447289075e-26,
+  18.564441180662666
+ ],
+ "_cstar_segments": {
+  "mid": "fitted to DR4 (69 colour bins, bp_rp 0.58..3.97)",
+  "blue": "fitted to DR4, joined to mid at 0.5 (7 colour bins >= 40 stars, bp_rp 0.17..0.47)",
+  "red": "fitted to DR4, joined to mid at 4.0 (30 colour bins >= 40 stars, bp_rp 4.03..5.48)"
+ },
+ "_cstar_sample": "1,857,170 sources, 30 random regions (seed 1202); trend from 13 < G < 18 (378,206); sigma(G) from 1.4826 MAD in 0.25-mag bins 13-21"
+}
