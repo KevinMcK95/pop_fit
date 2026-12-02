@@ -81,3 +81,21 @@ def unpack_cholesky(packed_vals, n=3):
     L = np.zeros((n, n))
     L[np.tril_indices(n)] = packed_vals
     return L
+
+
+# Secular (galactic) aberration drift, ported from bp3m.pipeline.secular_aberration.
+# The Solar System barycentre accelerates (mostly) toward the Galactic centre, giving every
+# source an apparent dipole proper motion of amplitude kappa toward the projected Galactic
+# centre.  It is present in Gaia DR3 proper motions (the frame removes spin, not this glide),
+# so QSOs show it instead of zero PM.  Klioner et al. 2021, A&A 649, A9: 5.05 +- 0.35 uas/yr.
+_RA_GC_DEG, _DEC_GC_DEG = 266.40499, -28.93617
+SECULAR_ABERRATION_KAPPA = 5.05e-3     # mas/yr
+
+
+def secular_aberration_pm(ra, dec, kappa=SECULAR_ABERRATION_KAPPA):
+    """Apparent (pmra*, pmdec) of extragalactic sources from secular aberration, mas/yr."""
+    ra = np.deg2rad(np.asarray(ra, float)); dec = np.deg2rad(np.asarray(dec, float))
+    a_gc, d_gc = np.deg2rad(_RA_GC_DEG), np.deg2rad(_DEC_GC_DEG)
+    pmra = kappa * np.cos(d_gc) * np.sin(a_gc - ra)
+    pmdec = kappa * (-np.sin(dec) * np.cos(d_gc) * np.cos(a_gc - ra) + np.cos(dec) * np.sin(d_gc))
+    return pmra, pmdec

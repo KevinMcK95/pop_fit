@@ -1,24 +1,19 @@
-# Pipeline outputs
-gal_fitting_results/
-
-# Large data files
-bp3m_data/
-milliquas.fits
-
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
-.eggs/
-dist/
-build/
-*.egg
-
-# Jupyter checkpoints
-.ipynb_checkpoints/
-
-# JAX compilation cache
-.cache/
-
-# macOS
-.DS_Store
+# fit outputs (written to ./gal_fitting_results/<field>/ of the working directory) and Gaia cone caches
+gal_fitting_results/
+*.csv.gz
+*.nc
+# data bundle (NOT in git: unpack popfit_data_dr3.tar.gz outside the repository and set POPFIT_DATA)
+popfit_data_dr3/
+milliquas.fits
+*.npy
+*.npz
+*.pkl
+*.parquet
+# never commit credentials or systematics-model parameters
+.casjobs*
+*credentials*
+.env
+systematics_models/

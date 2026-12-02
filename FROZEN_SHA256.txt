@@ -1,0 +1,29 @@
+# sha256 of every file of the frozen production source dev_1123/src_v14p_dev (2026-11-30 merge, v14p),
+# compared against dev_1123/src_v14p_dev_sha256.txt at copy time (2026-12-01).  Commit 1 = verbatim copy.
+# milliquas.fits (165 MB) is NOT in git: it is shipped in popfit_data_dr3.tar.gz (same sha256).
+4ed949d3cf212924b10b658a0d28c1a30a174f6c78f1b576721f6591ca79574e  CLAUDE.md  MATCH
+811fe49de0346b5dace5fe7482038a7170972e8b6e1699e23f6b476f3dda29fe  config.py  MATCH
+03c5c137bf8bff7c03af4188d2df6e7633f9ab67ea98881d0fe6a5d99c1520b0  data.py  MATCH
+7c8c82ce8bcc9183d510a8aa9918e0e0edd143fc1a9ad9b33069e199bba702f2  decontam.py  MATCH
+e7054f3b5d8c733a52c71e54a8c794c6af77a5abf598dbf76b5580a282d9b66d  disp_profile.py  MATCH
+9c3f05b009ae8afb3a8f01e180c31abab8ae41f99abf400660cd3b05ed773151  fit.py  MATCH
+034613e057edabf22cdbe9b356fc3561619b00cca7ad0482a4da8d7756bb1157  gaia_sys.py  MATCH
+9aca47b364e6004818629a5cad2f7725c7d129206c4358d4ba1fff4c038c3045  gaia_v3.py  MATCH
+2ac26998d353b4a8ada161b46889809f8382c40285923f3e76389f109a77089b  gp_sys.py  MATCH
+69464216bafa8961d3d06a1c07a6e27f1d726333f203f7c09c902dd5eda3d8bc  joint.py  MATCH
+703505c55f915ddce0cbd1c7b0a3cf344fa934530dec19df20ef23aefed861f4  membership.py  MATCH
+f68546aa5a76a2158876a0e8441b95b8d0a3ed5967f627b4b0794e322eaee72c  member_tail.py  MATCH
+d3fdec62e91ab4aaa39daead60f19cf10b668238db83501e6142db17fcfdb807  milliquas.fits  MATCH (not in git; data bundle)
+9acd46ffeef43a0489886febe1c16428e970ab4d161214dcefbab54d9a959cab  models.py  MATCH
+393b351f1cd4463ac4e81011a50edfedc78c1e47efe41b630ac636d159d6e2e7  mw_mdn.py  MATCH
+da29eb6f2af50412138c8dc9c7d1bdf710368ed65927a3d6105fc79ad54db3dd  n10_all.py  MATCH
+0cc42b5c16b4ed11f0a57c178a811f85943c1f8392a3761144bb7f7386acd19c  photometry.py  MATCH
+00d05101ea6eda8112010590fbc405dcc54f13f6326813387af834b1c52a8732  plots.py  MATCH
+7fe545d9da2a056ddfe03aef9388a688aacbe4521af8796725a15909276fbc3b  qso_mp.py  MATCH
+0d281c8bae1fe77ada69fc943500e8e8c766644014b3bed82266a17996817bcb  qso_sys.py  MATCH
+540db392ed45c75221c2f858cdb882d438afe770cf44014b134c4add8a28e94e  README_DEV.md  MATCH
+b8358a8edc4ece37c8881bd03c43513b8ab4368af1294ba52a36e29ccc562fc0  README.md  MATCH
+8206ff4f210966c425dd80b84b466db162bbaaab205b6171bca176271ba6a9e9  rotation_galaxy_params_lg.json  MATCH
+90e617b18a4530c15bc2e5d16b856c53cc743b642e960186912a88a3706b7f2a  rotation.py  MATCH
+d09f6641e7c04abbc8bac3bdd8b53aa43d4f2886e43afc7e87fae51f59de21b7  templates.py  MATCH
+416351bd62e3360ffee4e1a15acc52889ec5ab4bce0649edede454ec57155020  utils.py  MATCH

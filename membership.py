@@ -8,6 +8,8 @@ With draw_batch=50 and N=5000 stars, peak memory per iteration is ~150 MB.
 import numpy as np
 from tqdm import tqdm
 
+from data import bg_per_star
+
 # Tril indices for a 3×3 lower-triangular matrix (packed Cholesky order)
 _TRIL_R = np.array([0, 1, 1, 2, 2, 2])
 _TRIL_C = np.array([0, 0, 1, 0, 1, 2])
@@ -63,8 +65,38 @@ def _batch_logpdf(mu_b, cov_b, S_total, y_eff):
     return -0.5 * (3 * np.log(2 * np.pi) + logdet + maha)
 
 
+def _bg_batch_logpdf(bg_model, y, gmags, S_total):
+    """
+    Background log-PDF for a batch of draws when the background is convolved
+    with the per-draw measurement covariance (XD model).
+
+    y : (N,3) raw observations;  S_total : (b,N,3,3).  Returns (b,N).
+    """
+    means, covs, logw = bg_per_star(bg_model, gmags)          # (N,K,3) (N,K,3,3) (N,K)
+    out = None
+    for k in range(means.shape[1]):
+        if np.all(logw[:, k] < -600):
+            continue
+        C = covs[None, :, k] + S_total                         # (b,N,3,3)
+        d = (y - means[:, k])[None]                            # (1,N,3)
+        maha = np.einsum('bni,bnij,bnj->bn', np.broadcast_to(d, C.shape[:-1]),
+                         np.linalg.inv(C), np.broadcast_to(d, C.shape[:-1]))
+        lp = logw[None, :, k] - 0.5 * (3 * np.log(2 * np.pi) + np.linalg.slogdet(C)[1] + maha)
+        out = lp if out is None else np.logaddexp(out, lp)
+    return out
+
+
+def _bg_fixed_logpdf(bg_model, y, gmags):
+    """Background log-PDF (N,) for a non-convolving model (constant over draws)."""
+    means, covs, logw = bg_per_star(bg_model, gmags)
+    d = y[:, None, :] - means
+    maha = np.einsum('nki,nkij,nkj->nk', d, np.linalg.inv(covs), d)
+    lp = logw - 0.5 * (3 * np.log(2 * np.pi) + np.linalg.slogdet(covs)[1] + maha)
+    return np.logaddexp.reduce(lp, axis=1)
+
+
 def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
-                              survey_area, bg_means, bg_covs, bg_weights,
+                              survey_area, bg_model,
                               gmags_obs=None,
                               log_prior_qso=None,
                               spatial_profile='plummer',
@@ -77,12 +109,14 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
                               log_spatial_hst_b=None, hst_area=None,
                               log_prior_ws_hst_b=None,
                               S_latent_hst_a=None,
-                              S_latent_hst_b=None):
+                              S_latent_hst_b=None,
+                              gmags_hst_b=None,
+                              qso_drift=None, qso_drift_train=None):
     """
     Average per-star membership probabilities over *n_samples* posterior draws.
 
-    The MW background is represented by K fixed Gaussian components (pre-fit
-    sklearn GMM): bg_means (K,3), bg_covs (K,3,3), bg_weights (K,).
+    The MW background is the pre-fit mixture in *bg_model* (optionally binned
+    in G; deconvolved and re-convolved per star for the XD model).
 
     Parameters
     ----------
@@ -92,9 +126,9 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
     S_obs           : (N, 3, 3)
     log_prior_ws    : (N, 3)   – cols 1&2 are equal background weights
     survey_area     : float
-    bg_means        : (K, 3)   pre-fit background component means
-    bg_covs         : (K, 3, 3) pre-fit background component covariances
-    bg_weights      : (K,)     pre-fit background mixing weights
+    bg_model        : background dict (data.fit_background_model); convolving
+                      (XD) models are re-evaluated per draw with that draw's
+                      k(G), k₁ and floor, exactly as in the GMM likelihood.
     gmags_obs       : (N,) G magnitudes; ignored if None
     log_prior_qso   : (N,) per-source log QSO prior (photo + catalog); 3-class if not None
     spatial_profile : 'plummer' or 'sersic'
@@ -124,7 +158,10 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
       2-class : (final_probs, p_dwarf_samples, p_background_samples)
       3-class : (final_probs, p_dwarf_samples, p_background_samples, p_qso_samples[, qso_train_final_probs])
     With HST Group B (appended as last element in all cases):
-      + p_dwarf_hst_b_final : (N_B,) median P(dwarf) for Group B stars
+      + p_dwarf_hst_b_final : (N_B,) mean P(dwarf) for Group B stars
+
+    All returned per-star probabilities are posterior MEANS over draws (the
+    marginal membership probability), not medians.
     """
     rng      = np.random.default_rng(seed)
     # trace.posterior may be an xr.Dataset (old ArviZ) or xr.DataTree node
@@ -160,9 +197,12 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
     has_fstar = 'f_star'           in stacked
     has_khst  = 'k_hst'            in stacked
     has_sysh  = 'delta_pm_sys_hst' in stacked
+    has_fdw_b = 'f_dwarf_hst_b'    in stacked
 
     all_k1    = _scalar('k_1')       if has_k1    else np.zeros(n_draws)
     all_fdw   = _scalar('f_dwarf')   if has_fdw   else np.full(n_draws, 0.5)
+    # Older traces shared f_dwarf with Group B.
+    all_fdw_b = _scalar('f_dwarf_hst_b') if has_fdw_b else all_fdw
     all_fstar = _scalar('f_star')    if has_fstar else np.ones(n_draws)
     all_dpm   = _vec('delta_pm_sys') if has_sys   else None   # (n_draws, 2)
     all_khst  = _scalar('k_hst')             if has_khst  else np.ones(n_draws)
@@ -193,21 +233,10 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
         for j in range(2, len(log_prior_ws[0])):
             log_pw_bg = np.logaddexp(log_pw_bg, log_prior_ws[:, j])
 
-    log_bg_w       = np.log(np.maximum(bg_weights, 1e-300))                # (K,)
-    K              = len(bg_weights)
-
-    # Precompute background log-PDFs — the background uses raw y_obs (never
-    # shifted by delta_pm_sys), so the K-component mixture is constant across
-    # all posterior draws.  Computing it once avoids K × n_batches redundant
-    # 3×3 matrix inversions inside the main batch loop.
-    _bg_Cinv = [np.linalg.inv(bg_covs[k]) for k in range(K)]
-    _bg_ldet = [np.linalg.slogdet(bg_covs[k])[1] for k in range(K)]
-
-    _bg_parts = np.stack([
-        log_bg_w[k] + _bg_logpdf_flat(bg_means[k], _bg_Cinv[k], _bg_ldet[k], y_obs)
-        for k in range(K)
-    ], axis=0)                                                              # (K, N)
-    bg_logL_fixed = np.logaddexp.reduce(_bg_parts, axis=0)                 # (N,)
+    convolve = bool(bg_model['convolve'])
+    G_main = gmags_obs if gmags_obs is not None else np.full(N, np.nan)
+    # Non-convolving backgrounds are constant across draws: precompute once.
+    bg_logL_fixed = None if convolve else _bg_fixed_logpdf(bg_model, y_obs, G_main)
 
     use_kg = gmags_obs is not None
     G_ref  = float(np.nanmedian(gmags_obs)) if use_kg else 0.0
@@ -236,21 +265,15 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
 
         # Precompute background log-PDFs for training QSOs (raw y_obs_qso_train,
         # constant across draws — same reasoning as the main-field precomputation).
-        _bg_q_parts = np.stack([
-            log_bg_w[k] + _bg_logpdf_flat(
-                bg_means[k], _bg_Cinv[k], _bg_ldet[k], y_obs_qso_train)
-            for k in range(K)
-        ], axis=0)                                                          # (K, M)
-        bg_logL_qso_fixed = np.logaddexp.reduce(_bg_q_parts, axis=0)      # (M,)
+        G_qso = gmags_qso_train if gmags_qso_train is not None else np.full(M, np.nan)
+        bg_logL_qso_fixed = (None if convolve
+                             else _bg_fixed_logpdf(bg_model, y_obs_qso_train, G_qso))
 
     # Group B precomputation: background log-PDFs (constant across draws)
     if _has_hst_b:
-        _bg_b_parts = np.stack([
-            log_bg_w[k] + _bg_logpdf_flat(
-                bg_means[k], _bg_Cinv[k], _bg_ldet[k], y_obs_hst_b)
-            for k in range(K)
-        ], axis=0)                                                       # (K, N_B)
-        bg_logL_hst_b_fixed = np.logaddexp.reduce(_bg_b_parts, axis=0) # (N_B,)
+        G_b = gmags_hst_b if gmags_hst_b is not None else np.full(N_B, np.nan)
+        bg_logL_hst_b_fixed = (None if convolve
+                               else _bg_fixed_logpdf(bg_model, y_obs_hst_b, G_b))
         log_spatial_hst_b_mw = np.log(1.0 / float(hst_area))
 
         log_pw_bg_b = np.copy(log_prior_ws_hst_b[:, 1])
@@ -359,8 +382,10 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
         # ── Background logsumexp over K fixed components: (b, N) ─────────
         # bg_logL_fixed is precomputed before the batch loop (raw y_obs, no
         # delta_pm_sys shift) — see comment above.  Broadcast (N,) → (b, N).
+        bg_ll = (_bg_batch_logpdf(bg_model, y_obs, G_main, S_total) if convolve
+                 else bg_logL_fixed[None, :])
         log_p_bg    = (log_fstar_b + log_fdbg_b + log_pw_bg[None, :]
-                       + bg_logL_fixed[None, :] + log_spatial_mw)         # (b, N)
+                       + bg_ll + log_spatial_mw)                          # (b, N)
 
         log_p_floor = np.full_like(log_p_d, np.log(1e-300))
 
@@ -369,7 +394,9 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
             log_fqso_b = np.log(np.clip(1.0 - all_fstar[sl], 1e-9, 1-1e-9))[:, None]
             zero_cov   = np.zeros((b, 3, 3))   # reused by training block below
             zero_mu    = np.zeros((b, 3))
-            logL_qso_c = _batch_logpdf(zero_mu, zero_cov, S_total, y_eff)
+            _y_q = y_eff if qso_drift is None else (
+                np.asarray(y_eff) - np.column_stack([qso_drift, np.zeros(N)])[None])
+            logL_qso_c = _batch_logpdf(zero_mu, zero_cov, S_total, _y_q)
             log_p_qso  = (log_fqso_b + log_prior_qso[None, :]
                           + logL_qso_c + log_spatial_mw)                  # (b, N)
             log_denom  = np.logaddexp(
@@ -426,11 +453,15 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
                          + logL_d_q + log_sp_dw_q)
 
             # Background PDF for training sources: precomputed from raw y_obs_qso_train
+            bg_ll_q = (_bg_batch_logpdf(bg_model, y_obs_qso_train, G_qso, S_total_q)
+                       if convolve else bg_logL_qso_fixed[None, :])
             log_p_bg_q  = (log_fstar_b + log_fdbg_b + log_pw_bg_q[None, :]
-                           + bg_logL_qso_fixed[None, :] + log_spatial_mw)
+                           + bg_ll_q + log_spatial_mw)
 
             # QSO PDF for training sources
-            logL_qso_q  = _batch_logpdf(zero_mu, zero_cov, S_total_q, y_eff_q)
+            _y_qq = y_eff_q if qso_drift_train is None else (
+                np.asarray(y_eff_q) - np.column_stack([qso_drift_train, np.zeros(M)])[None])
+            logL_qso_q  = _batch_logpdf(zero_mu, zero_cov, S_total_q, _y_qq)
             log_p_qso_q = (log_fqso_b + log_prior_qso_train[None, :]
                            + logL_qso_q + log_spatial_mw)
 
@@ -459,25 +490,29 @@ def compute_membership_probs(trace, y_obs, pos_obs, S_obs, log_prior_ws,
             # 2-class model for Group B (HST stars are not QSOs)
             logL_b_d   = _batch_logpdf(all_mud[sl], _chol_to_cov(all_Ld[sl]),
                                         S_total_b, y_eff_b)
-            log_p_b_d  = (log_fdw_b + log_prior_ws_hst_b[None, :, 0]
+            _fb = np.clip(all_fdw_b[sl], 1e-9, 1 - 1e-9)[:, None]
+            log_p_b_d  = (np.log(_fb) + log_prior_ws_hst_b[None, :, 0]
                           + logL_b_d + log_spatial_hst_b[None, :])   # (b, N_B)
-            log_p_b_bg = (log_fdbg_b + log_pw_bg_b[None, :]
-                          + bg_logL_hst_b_fixed[None, :]
-                          + log_spatial_hst_b_mw)                     # (b, N_B)
+            bg_ll_b = (_bg_batch_logpdf(bg_model, y_obs_hst_b, G_b, S_total_b)
+                       if convolve else bg_logL_hst_b_fixed[None, :])
+            log_p_b_bg = (np.log1p(-_fb) + log_pw_bg_b[None, :]
+                          + bg_ll_b + log_spatial_hst_b_mw)           # (b, N_B)
             log_p_b_fl = np.full_like(log_p_b_d, np.log(1e-300))
             log_denom_b = np.logaddexp(
                 np.logaddexp(log_p_b_d, log_p_b_bg), log_p_b_fl)
             p_dwarf_b_samples[sl, :] = np.exp(log_p_b_d - log_denom_b)
 
-    final_membership_probs = np.median(p_dwarf_samples, axis=0)
-    hst_b_final = (np.median(p_dwarf_b_samples, axis=0)
+    # Posterior mean = marginal membership probability (the median of a
+    # skewed per-draw distribution is not a probability of anything).
+    final_membership_probs = np.mean(p_dwarf_samples, axis=0)
+    hst_b_final = (np.mean(p_dwarf_b_samples, axis=0)
                    if _has_hst_b else None)
 
     if has_3class:
         if has_qso_train:
             result = (final_membership_probs, p_dwarf_samples,
                       p_background_samples, p_qso_samples,
-                      np.median(p_qso_train_samples, axis=0))
+                      np.mean(p_qso_train_samples, axis=0))
         else:
             result = (final_membership_probs, p_dwarf_samples,
                       p_background_samples, p_qso_samples)

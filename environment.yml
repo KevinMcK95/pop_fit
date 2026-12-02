@@ -1,0 +1,40 @@
+# pop_fit (Gaia-only population fit), tag dr3-v14p-portable.
+# Versions reproduce the production environment (pymc_env, 2026-12-01).  The exact pins matter most for
+# arviz (0.23.4: plot_posterior / plot_dist_comparison), pymc / pytensor / nutpie / numpyro / jax (sampler
+# numerics) and h5netcdf (trace writing; without it the trace is NOT saved).
+name: popfit
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.14.5
+  - pymc=5.28.5
+  - pytensor=2.38.3
+  - nutpie=0.16.10
+  - numpyro=0.21.0
+  - jax=0.9.2
+  - jaxlib=0.9.2
+  - arviz=0.23.4
+  - h5netcdf=1.8.1
+  - h5py=3.16.0
+  - numpy=2.4.6
+  - scipy=1.17.1
+  - pandas=3.0.3
+  - xarray=2026.4.0
+  - zarr=3.2.1
+  - numba=0.65.1
+  - astropy=7.2.0
+  - astroquery=0.4.11
+  - pyvo=1.8.1
+  - scikit-learn=1.8.0
+  - matplotlib=3.10.9
+  - pyarrow=24.0.0
+  - tqdm=4.67.3
+  - requests=2.34.2
+  - threadpoolctl=3.6.0
+  - joblib=1.5.3
+  - libblas=*=*mkl
+  - pip
+  - pip:
+      - gaiadr3-zeropoint==0.1.0   # Lindegren+2021 parallax zero point (import zero_point)
+      - healpy==1.20.0             # systematics/ engine only (gaia_sys.py); not used by the no-systematics recipe

@@ -14,7 +14,9 @@ from config import (
     PARALLAX_SYS_ERR, PM_SYS_ERR, GAIA_MEAN_INFLATE,
     PM_TO_VEL_FACT, PRIOR_MEAN_UNCERT,
     GAIA_BG_RADIUS_FACTOR, GAIA_MIN_RADIUS_DEG, GAIA_MAX_RADIUS_DEG,
-    GAIA_BG_SPATIAL_THRESHOLD, GAIA_BG_MIN_STARS,
+    GAIA_BG_SPATIAL_THRESHOLD, GAIA_BG_MIN_STARS, GAIA_BG_MIN_THRESHOLD,
+    QUALITY_CSTAR_NSIGMA, QUALITY_AEN_SIG_MAX, QUALITY_IPD_MULTI_MAX,
+    QUALITY_GALAXY_PROB_MAX,
 )
 
 
@@ -28,6 +30,40 @@ _GAIA_REQUIRED_COLS = frozenset({
     'gmag', 'gmag_error', 'bpmag', 'bpmag_error', 'rpmag', 'rpmag_error',
     'bp_rp', 'bp_rp_error', 'ruwe',
 })
+
+# Quality columns: queried for every download and used by apply_quality_cuts().  For load_gaia_data they are
+# part of _GAIA_EXPECTED_COLS (older caches are re-downloaded); only explicit --gaia-csv inputs may lack them.
+_GAIA_QUALITY_COLS = ('phot_bp_rp_excess_factor', 'astrometric_excess_noise_sig',
+                      'ipd_frac_multi_peak', 'classprob_dsc_combmod_galaxy')
+
+# Strict ("clean-data") cuts, all off by default; fit.py --strict-quality / --ruwe-max set them.
+# Field stars only: the QSO samples (and the qso_sys / GP kernel calibrated on them) keep RUWE < 1.4.
+RUWE_MAX = 1.4
+QUALITY_IPD_GOF_MAX = None      # ipd_gof_harmonic_amplitude
+QUALITY_VIS_MIN = None          # visibility_periods_used
+QUALITY_BLEND_MAX = None        # BP+RP blended-transit fraction (Riello+2021 beta)
+# Photometric flags (C*, and the blend fraction when strict cuts are on) flag contaminated BP/RP photometry, not bad
+# astrometry: with this on, sources failing ONLY those flags are kept with their colour masked (bpmag, rpmag, bp_rp and
+# errors -> NaN; the G-only CMD / flag densities are used) and their 6p astrometry restored to the unconditioned values
+# (condition_6p_on_colour used the contaminated colour).  Set by fit.py --cstar-as-missing-colour (LAB_NOTEBOOK 2.26).
+QUALITY_CSTAR_AS_MISSING_COLOUR = False
+_COLOUR_COLS = ('bpmag', 'bpmag_error', 'rpmag', 'rpmag_error', 'bp_rp', 'bp_rp_error',
+                'phot_bp_mean_mag', 'phot_rp_mean_mag', 'phot_bp_mean_mag_error', 'phot_rp_mean_mag_error')
+_COND_6P_COLS = ('pmra', 'pmdec', 'parallax', 'pmra_error', 'pmdec_error', 'parallax_error',
+                 'pmra_pmdec_corr', 'parallax_pmra_corr', 'parallax_pmdec_corr')
+_GAIA_STRICT_COLS = ('ipd_gof_harmonic_amplitude', 'visibility_periods_used',
+                     'phot_bp_n_blended_transits', 'phot_rp_n_blended_transits', 'phot_bp_n_obs', 'phot_rp_n_obs')
+
+# Everything a cache must hold for the production corrections (load_gaia_data re-downloads otherwise; no fallback):
+# required + quality cuts + strict cuts + L21 zero point + 6p pseudocolour conditioning.
+_GAIA_EXPECTED_COLS = (_GAIA_REQUIRED_COLS | set(_GAIA_QUALITY_COLS) | set(_GAIA_STRICT_COLS)
+                       | {'nu_eff_used_in_astrometry', 'pseudocolour', 'ecl_lat', 'astrometric_params_solved',
+                          'pseudocolour_error', 'parallax_pseudocolour_corr', 'pmra_pseudocolour_corr',
+                          'pmdec_pseudocolour_corr'})
+
+
+def _strict_on():
+    return any(v is not None for v in (QUALITY_IPD_GOF_MAX, QUALITY_VIS_MIN, QUALITY_BLEND_MAX))
 
 # Columns that must be present in a valid QSO candidate cache file.
 # The QSO cache stores the raw TAP result (not standardised).
@@ -44,6 +80,33 @@ def load_lvd_catalog():
     return pd.read_csv(LVD_CATALOG_PATH)
 
 
+def lvd_key_for(field, lvd_df=None):
+    """
+    LVD key for a field name, or None.  Order: the LVD_TRANSLATION alias table (legacy short
+    names such as 'Leo_I'); an exact LVD key ('ursa_minor_1'); a case / separator-insensitive
+    match on the LVD 'key' or 'name' columns ('Ursa Minor', 'ursa-minor-1', 'NGC 6752').
+    """
+    if field in LVD_TRANSLATION:
+        return LVD_TRANSLATION[field]
+    if lvd_df is None:
+        try:
+            lvd_df = load_lvd_catalog()
+        except Exception:
+            return None
+    keys = lvd_df['key'].astype(str)
+    if (keys == field).any():
+        return field
+    norm = lambda s: str(s).lower().replace(' ', '').replace('_', '').replace('-', '')
+    nf = norm(field)
+    for col in ('key', 'name'):
+        if col not in lvd_df.columns:
+            continue
+        hit = lvd_df[lvd_df[col].astype(str).map(norm) == nf]
+        if len(hit):
+            return str(hit['key'].iloc[0])
+    return None
+
+
 def resolve_field_name(field, lvd_df=None):
     """
     Resolve *field* to the canonical CLI key used in LVD_TRANSLATION.
@@ -58,46 +121,67 @@ def resolve_field_name(field, lvd_df=None):
 
     Raises ValueError (listing available fields) if nothing matches.
     """
-    def _norm(s):
-        return s.lower().replace(' ', '').replace('_', '').replace('-', '')
-
-    # 1. Exact
+    # Any field the LVD knows works directly: legacy aliases keep their names, other inputs are
+    # canonicalised to the LVD key (so output directories are named by LVD key).
     if field in LVD_TRANSLATION:
         return field
+    key = lvd_key_for(field, lvd_df)
+    if key is not None:
+        if key != field:
+            print(f'  Note: resolved field "{field}" → LVD key "{key}"')
+        return key
+    raise ValueError(f'Field "{field}" not found in the LVD ({LVD_CATALOG_PATH}) by key or name, nor in the '
+                     f'LVD_TRANSLATION alias table; use --priors-json for systems outside the LVD.')
 
-    # 2. Case/separator-insensitive against LVD_TRANSLATION keys
-    norm_in = _norm(field)
-    for canonical in LVD_TRANSLATION:
-        if _norm(canonical) == norm_in:
-            print(f'  Note: resolved field "{field}" → "{canonical}"')
-            return canonical
 
-    # 3. Match against LVD catalog columns
-    if lvd_df is not None:
-        # Build reverse map: lvd_key → cli_key
-        rev = {v: k for k, v in LVD_TRANSLATION.items()}
-        for col in ['key', 'name']:
-            if col not in lvd_df.columns:
-                continue
-            for val in lvd_df[col].dropna().astype(str):
-                if _norm(val) == norm_in:
-                    # val matched; find the LVD 'key' for this row
-                    matched_rows = lvd_df[lvd_df[col].astype(str) == val]
-                    if matched_rows.empty:
-                        continue
-                    lvd_key = str(matched_rows['key'].values[0])
-                    if lvd_key in rev:
-                        canonical = rev[lvd_key]
-                        print(f'  Note: resolved field "{field}" → "{canonical}" '
-                              f'(matched LVD {col}="{val}")')
-                        return canonical
+_BAUMGARDT = None
 
-    available = '\n  '.join(sorted(LVD_TRANSLATION.keys()))
-    raise ValueError(
-        f'Field "{field}" not recognised.\n'
-        f'Available fields:\n  {available}\n'
-        f'To add a new field, add an entry to LVD_TRANSLATION in config.py.'
-    )
+
+def baumgardt_row(ra_deg, dec_deg, max_sep_arcmin=2.0):
+    """Nearest Baumgardt GC entry within max_sep_arcmin of (ra, dec), or None.  Returns a dict with
+    name, rt_arcmin (tidal radius), rhl_arcmin (projected half-light radius), sig0 (central
+    velocity dispersion, km/s) and R_sun (kpc)."""
+    global _BAUMGARDT
+    from config import BAUMGARDT_TABLE
+    if _BAUMGARDT is None:
+        if not os.path.exists(BAUMGARDT_TABLE):
+            _BAUMGARDT = pd.DataFrame()
+        else:
+            with open(BAUMGARDT_TABLE) as fh:
+                names = fh.readline().lstrip('#').split()
+            _BAUMGARDT = pd.read_csv(BAUMGARDT_TABLE, sep=r'\s+', comment='#', header=None, names=names)
+    if _BAUMGARDT.empty or not (np.isfinite(ra_deg) and np.isfinite(dec_deg)):
+        return None
+    b = _BAUMGARDT
+    cd = np.cos(np.radians(dec_deg))
+    sep = np.hypot(((b['RA'].to_numpy(float) - ra_deg + 180) % 360 - 180) * cd, b['DEC'].to_numpy(float) - dec_deg) * 60
+    k = int(np.argmin(sep))
+    if sep[k] > max_sep_arcmin:
+        return None
+    r = b.iloc[k]
+    to_arcmin = lambda pc: float(pc) / (float(r['R_Sun']) * 1e3) * 180.0 / np.pi * 60.0
+    return dict(name=r['Cluster'], rt_arcmin=to_arcmin(r['rt']), rhl_arcmin=to_arcmin(r['rh,l']),
+                sig0=float(r['sig0']), R_sun=float(r['R_Sun']), sep_arcmin=float(sep[k]))
+
+
+def cluster_background_r_ell(field, lvd_df):
+    """Background-region threshold in units of r_h: GAIA_BG_SPATIAL_THRESHOLD for galaxies, and
+    max(that, CLUSTER_BG_RT_FACTOR r_t / r_h) for Baumgardt globular clusters (whose 7 r_h lies
+    deep inside the tidal radius).  Returns (threshold, baumgardt_dict or None)."""
+    from config import CLUSTER_BG_RT_FACTOR
+    key = lvd_key_for(field, lvd_df)
+    if key is None or lvd_df is None:
+        return GAIA_BG_SPATIAL_THRESHOLD, None
+    row = lvd_df.loc[lvd_df['key'] == key]
+    if row.empty:
+        return GAIA_BG_SPATIAL_THRESHOLD, None
+    if 'confirmed_galaxy' in row and float(np.nan_to_num(row['confirmed_galaxy'].values[0], nan=0)) == 1:
+        return GAIA_BG_SPATIAL_THRESHOLD, None           # a galaxy (e.g. Sagittarius, with M54 at its centre)
+    br = baumgardt_row(float(row['ra'].values[0]), float(row['dec'].values[0]))
+    rh = float(row['rhalf'].values[0]) if 'rhalf' in row and np.isfinite(row['rhalf'].values[0]) else np.nan
+    if br is None or not np.isfinite(rh) or rh <= 0:
+        return GAIA_BG_SPATIAL_THRESHOLD, br
+    return max(GAIA_BG_SPATIAL_THRESHOLD, CLUSTER_BG_RT_FACTOR * br['rt_arcmin'] / rh), br
 
 
 def _auto_search_radius_deg(field, lvd_df):
@@ -105,12 +189,12 @@ def _auto_search_radius_deg(field, lvd_df):
     Search radius = GAIA_BG_RADIUS_FACTOR × rhalf, clamped to
     [GAIA_MIN_RADIUS_DEG, GAIA_MAX_RADIUS_DEG].
     """
-    lvd_key = LVD_TRANSLATION.get(field)
+    lvd_key = lvd_key_for(field, lvd_df)
     rhalf_arcmin = np.nan
     if lvd_key and lvd_df is not None:
         row = lvd_df.loc[lvd_df['key'] == lvd_key]
         if not row.empty:
-            for col in ['rhalf', 'rcore', 'rad_sersic']:
+            for col in ['rhalf', 'rad_sersic', 'rcore']:
                 if col in row.columns:
                     v = float(row[col].values[0])
                     if np.isfinite(v) and v > 0:
@@ -119,6 +203,13 @@ def _auto_search_radius_deg(field, lvd_df):
     if not np.isfinite(rhalf_arcmin):
         rhalf_arcmin = 6.0
     radius = GAIA_BG_RADIUS_FACTOR * rhalf_arcmin / 60.0
+    if lvd_key and lvd_df is not None and not row.empty:
+        # globular clusters: the background region must lie beyond the tidal radius
+        from config import CLUSTER_CONE_RT_FACTOR
+        _gal = 'confirmed_galaxy' in row and float(np.nan_to_num(row['confirmed_galaxy'].values[0], nan=0)) == 1
+        br = None if _gal else baumgardt_row(float(row['ra'].values[0]), float(row['dec'].values[0]))
+        if br is not None:
+            radius = max(radius, CLUSTER_CONE_RT_FACTOR * br['rt_arcmin'] / 60.0)
     return float(np.clip(radius, GAIA_MIN_RADIUS_DEG, GAIA_MAX_RADIUS_DEG))
 
 
@@ -129,7 +220,7 @@ def _get_field_center(field, lvd_df):
     pd_entry = PROP_DICT.get(field, {})
     if pd_entry.get('ra') is not None:
         return float(pd_entry['ra']), float(pd_entry['dec'])
-    lvd_key = LVD_TRANSLATION.get(field)
+    lvd_key = lvd_key_for(field, lvd_df)
     if lvd_key and lvd_df is not None:
         row = lvd_df.loc[lvd_df['key'] == lvd_key]
         if not row.empty:
@@ -137,16 +228,192 @@ def _get_field_center(field, lvd_df):
     raise ValueError(f'Cannot determine centre coordinates for field "{field}"')
 
 
-def _query_gaia_dr3(ra_deg, dec_deg, radius_deg):
+# --- Gaia TAP access (same approach as bp3m.pipeline.download_gaia) ---------
+# Default mirror: Heidelberg ARI (same gaiadr3 schema as ESA, much faster, not
+# subject to the ESA archive's DR4-preparation outages).  'esa' selects ESA.
+GAIA_TAP_URLS = {
+    'heidelberg': 'https://gaia.ari.uni-heidelberg.de/tap',
+    'esa':        None,          # astroquery's default GaiaClass
+}
+DEFAULT_GAIA_TAP = 'heidelberg'
+# DaCHS (Heidelberg) silently truncates async jobs at 100,000 rows unless
+# MAXREC is given; results exactly at a known limit are refused.
+GAIA_MAXREC = 10_000_000
+_TAP_TIMEOUT = 900      # seconds of wall clock per attempt
+_TAP_RETRIES = 3
+# Mirror failover (2026-10-18, user request after the 10-16..18 Heidelberg outage): the primary mirror gets
+# _TAP_PRIMARY_BUDGET seconds in total (attempts of at most that length); on failure the query moves to the other
+# mirror(s) with the normal timeout and retries.  Both mirrors serve the same gaiadr3 tables (identical rows and values
+# for the production queries: pop_fit_review/kernel_v3/mirror_check, LAB_NOTEBOOK).  Which mirror served each query is
+# printed and recorded in LAST_TAP_SERVER (load_gaia_data writes it next to the cache).
+_TAP_PRIMARY_BUDGET = 300
+TAP_FAILOVER = True
+VERIFY_ROW_COUNT = True    # results >= 1000 rows are checked against COUNT(*) of the same query
+LAST_TAP_SERVER = {}
+# Portable build (2026-12-01): the Heidelberg ASYNC queue hung (5-row jobs > 300 s, repeatedly on 12-01) while its SYNC
+# endpoint answered in < 1 s.  Heidelberg queries therefore POST to <url>/sync (REQUEST=doQuery, FORMAT=votable,
+# MAXREC=GAIA_MAXREC) and the VOTable reply is read with astropy exactly as astroquery reads async results
+# (Table.read(format='votable', use_names_over_ids=False) + astroquery's unit correction), so the cached catalogues are
+# the same.  Unchanged: the exact-limit refusal, the COUNT(*) row check, the retries, the wall-clock cap and the mirror
+# failover.  A DaCHS QUERY_STATUS OVERFLOW (truncated result) or ERROR, and any non-VOTable reply, is an error (no
+# partial data).  POPFIT_TAP_ASYNC=1 restores the async jobs (the frozen behaviour).
+TAP_SYNC_SERVERS = frozenset() if os.environ.get('POPFIT_TAP_ASYNC') == '1' else frozenset({'heidelberg'})
+
+
+def _tap_sync_votable(url, query, timeout):
+    """One synchronous TAP query (POST doQuery) on *url*; returns an astropy Table.  Truncation / error = exception."""
+    import io, re, urllib.request, urllib.parse
+    from astropy.table import Table
+    from astroquery.utils.tap.xmlparser import utils as _aq_utils
+    body = urllib.parse.urlencode(dict(REQUEST='doQuery', LANG='ADQL', FORMAT='votable', MAXREC=str(GAIA_MAXREC),
+                                       QUERY=query)).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data=body), timeout=timeout) as r:
+        raw = r.read()
+    head = raw[:4096].lstrip()
+    if not (head.startswith(b'<?xml') or head.startswith(b'<VOTABLE')):
+        raise RuntimeError(f'sync TAP reply is not a VOTable: {raw[:200]!r}')
+    status = [m.group(1).decode() for m in
+              re.finditer(rb'<INFO[^>]*name="QUERY_STATUS"[^>]*value="([A-Za-z]+)"', raw)]
+    status += [m.group(1).decode() for m in
+               re.finditer(rb'<INFO[^>]*value="([A-Za-z]+)"[^>]*name="QUERY_STATUS"', raw)]
+    if 'ERROR' in status:
+        raise RuntimeError(f'sync TAP query rejected (QUERY_STATUS ERROR): {raw[:600]!r}')
+    if 'OVERFLOW' in status:
+        raise RuntimeError(f'sync TAP result OVERFLOW at MAXREC={GAIA_MAXREC}: refusing a truncated catalogue')
+    tbl = Table.read(io.BytesIO(raw), format='votable', use_names_over_ids=False)
+    _aq_utils.modify_unrecognized_table_units(tbl)
+    return tbl
+
+
+def _run_gaia_tap(query, tap_server=None, what='Gaia query'):
+    """
+    Run an ADQL query on the chosen Gaia TAP mirror, failing over to the other mirror(s); returns an astropy Table.
+    The primary gets _TAP_PRIMARY_BUDGET seconds; each fallback mirror _TAP_RETRIES attempts of _TAP_TIMEOUT.
+    All mirrors failing is a hard error (no fallback data).
+    """
+    primary = (tap_server or DEFAULT_GAIA_TAP).lower()
+    if primary not in GAIA_TAP_URLS:
+        raise ValueError(f'unknown Gaia TAP server {tap_server!r}; use one of {list(GAIA_TAP_URLS)}')
+    order = [primary] + ([s for s in GAIA_TAP_URLS if s != primary] if TAP_FAILOVER else [])
+    errors = []
+    for k, server in enumerate(order):
+        last_mirror = k == len(order) - 1
+        budget = None if last_mirror else _TAP_PRIMARY_BUDGET
+        try:
+            tbl = _run_gaia_tap_on(query, server, what, budget)
+            if VERIFY_ROW_COUNT and len(tbl) >= 1000 and not query.lstrip().upper().startswith('SELECT COUNT'):
+                # the ESA archive's 2026-10 release changed its row limits without stating them: confirm the full
+                # result arrived (same query, server-side count)
+                c = _run_gaia_tap_on(f'SELECT COUNT(*) AS n FROM ({query}) AS sub', server, f'{what} (row count)', budget)
+                n_true = int(np.asarray(c[c.colnames[0]])[0])
+                if n_true != len(tbl):
+                    raise RuntimeError(f'{what} on {server}: {len(tbl):,} rows returned but COUNT(*) = {n_true:,}; '
+                                       f'refusing a truncated catalogue')
+            LAST_TAP_SERVER[what] = server
+            if k > 0:
+                print(f'  {what}: served by {server} (failover from {order[0]})', flush=True)
+            return tbl
+        except RuntimeError as exc:
+            if 'refusing a truncated catalogue' in str(exc):
+                raise                                   # a limit problem, not a mirror outage
+            errors.append(f'{server}: {exc}')
+            if not last_mirror:
+                print(f'  {what}: {server} failed within {_TAP_PRIMARY_BUDGET}s; failing over to {order[k + 1]}', flush=True)
+    raise RuntimeError(f'{what} failed on all Gaia TAP mirrors: ' + ' | '.join(errors))
+
+
+def _run_gaia_tap_on(query, server, what='Gaia query', budget=None):
+    """
+    One mirror.  Each attempt runs in a daemon thread with a hard wall-clock cap (a hung TAP socket otherwise blocks
+    for hours), with retries and back-off.  budget (s): total wall-clock allowance (attempts are capped to fit);
+    None = _TAP_RETRIES attempts of _TAP_TIMEOUT.
+    """
+    import threading, time, queue as _q
+    t_start = time.time()
+
+    def _once():
+        if GAIA_TAP_URLS[server] is None:
+            from astroquery.gaia import Gaia
+            Gaia.ROW_LIMIT = -1
+            job = Gaia.launch_job_async(query, dump_to_file=False, verbose=False)
+        elif server in TAP_SYNC_SERVERS:
+            return _tap_sync_votable(GAIA_TAP_URLS[server].rstrip('/') + '/sync', query, _TAP_TIMEOUT)
+        else:
+            from astroquery.utils.tap.core import TapPlus
+            job = TapPlus(url=GAIA_TAP_URLS[server], verbose=False).launch_job_async(
+                query, maxrec=GAIA_MAXREC, dump_to_file=False, verbose=False)
+        return job.get_results()
+
+    last = None
+    for attempt in range(_TAP_RETRIES):
+        cap = _TAP_TIMEOUT if budget is None else budget - (time.time() - t_start)
+        if cap <= 5:
+            break
+        cap = min(cap, _TAP_TIMEOUT)
+        out = _q.Queue(maxsize=1)
+        def _worker():
+            try:
+                out.put(('ok', _once()))
+            except Exception as exc:          # noqa: BLE001
+                out.put(('err', exc))
+        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            status, payload = out.get(timeout=cap)
+        except _q.Empty:
+            status, payload = 'err', TimeoutError(f'{what} timed out after {cap:.0f}s')
+        if status == 'ok':
+            n = len(payload)
+            if n in (100_000, 2_000, 3_000_000, GAIA_MAXREC):
+                raise RuntimeError(f'{what} returned exactly {n} rows — a TAP output limit, '
+                                   f'not the true count; refusing a truncated catalogue')
+            return payload
+        last = payload
+        if attempt < _TAP_RETRIES - 1:
+            wait = 20 * (attempt + 1)
+            if budget is not None and time.time() - t_start + wait > budget - 5:
+                break
+            print(f'  {what} on {server} failed ({payload}); retry {attempt + 2}/{_TAP_RETRIES} '
+                  f'in {wait}s', flush=True)
+            time.sleep(wait)
+    raise RuntimeError(f'{what} failed on {server} after {attempt + 1} attempt(s) '
+                       f'({time.time() - t_start:.0f}s): {last}') from last
+
+
+_GAIA_BOOL_COLS = frozenset({
+    'duplicated_source', 'in_qso_candidates', 'in_galaxy_candidates', 'in_andromeda_survey', 'has_xp_continuous',
+    'has_xp_sampled', 'has_rvs', 'has_epoch_photometry', 'has_epoch_rv', 'has_mcmc_gspphot', 'has_mcmc_msc'})
+
+
+def sanitize_bool_cols(df):
+    """
+    Normalise Gaia boolean flags (in_qso_candidates, in_galaxy_candidates,
+    has_xp_*, ...) to numpy bool, whichever mirror or cache they came from.
+
+    ESA returns real booleans; Heidelberg (DaCHS) returns 0/1 int16; CSV
+    round-trips can leave 'True'/'False' strings, for which a plain
+    astype(bool) would turn 'False' into True.  Missing values → False, the
+    same convention as bp3m (fillna(False).astype(bool)).
+    """
+    for col in df.columns:
+        # name prefixes plus the full gaiadr3.gaia_source boolean list: 'duplicated_source' was left as int 0/1 from
+        # Heidelberg but bool from ESA (mirror round-trip test 2026-10-18)
+        if not (col.startswith('in_') or col.startswith('has_') or col in _GAIA_BOOL_COLS):
+            continue
+        v = df[col]
+        # string-like (object or pandas' str dtype): parse, never astype(bool)
+        if not (pd.api.types.is_bool_dtype(v) or pd.api.types.is_numeric_dtype(v)):
+            v = v.map(lambda x: str(x).strip().lower() in ('true', '1', 't')
+                      if x is not None and x == x else False)
+        df[col] = v.fillna(False).astype(bool).to_numpy()
+    return df
+
+
+def _query_gaia_dr3(ra_deg, dec_deg, radius_deg, tap_server=None):
     """
     TAP cone search on gaiadr3.gaia_source.  Returns a raw astropy Table.
     Stars without a 5- or 6-parameter astrometric solution are excluded so
     the result is limited to sources with proper motions and parallax.
     """
-    from astroquery.gaia import Gaia
-    Gaia.MAIN_GAIA_TABLE = 'gaiadr3.gaia_source'
-    Gaia.ROW_LIMIT = -1
-
     query = f"""
     SELECT source_id, ra, dec,
            pmra, pmra_error, pmdec, pmdec_error, pmra_pmdec_corr,
@@ -154,7 +421,13 @@ def _query_gaia_dr3(ra_deg, dec_deg, radius_deg):
            phot_g_mean_mag, phot_g_mean_flux, phot_g_mean_flux_error,
            phot_bp_mean_mag, phot_bp_mean_flux, phot_bp_mean_flux_error,
            phot_rp_mean_mag, phot_rp_mean_flux, phot_rp_mean_flux_error,
-           bp_rp, ruwe
+           bp_rp, ruwe,
+           phot_bp_rp_excess_factor, astrometric_excess_noise_sig,
+           ipd_frac_multi_peak, classprob_dsc_combmod_galaxy,
+           ipd_gof_harmonic_amplitude, visibility_periods_used,
+           phot_bp_n_blended_transits, phot_rp_n_blended_transits, phot_bp_n_obs, phot_rp_n_obs,
+           nu_eff_used_in_astrometry, pseudocolour, ecl_lat, astrometric_params_solved,
+           pseudocolour_error, parallax_pseudocolour_corr, pmra_pseudocolour_corr, pmdec_pseudocolour_corr
     FROM gaiadr3.gaia_source
     WHERE CONTAINS(
         POINT('ICRS', ra, dec),
@@ -163,10 +436,9 @@ def _query_gaia_dr3(ra_deg, dec_deg, radius_deg):
     AND astrometric_params_solved >= 31
     """
 
-    print(f'  Querying Gaia DR3: centre ({ra_deg:.4f}, {dec_deg:.4f}), '
-          f'r = {radius_deg * 60:.1f} arcmin...')
-    job = Gaia.launch_job_async(query, dump_to_file=False, verbose=False)
-    return job.get_results()
+    print(f'  Querying Gaia DR3 ({tap_server or DEFAULT_GAIA_TAP}): centre '
+          f'({ra_deg:.4f}, {dec_deg:.4f}), r = {radius_deg * 60:.1f} arcmin...', flush=True)
+    return _run_gaia_tap(query, tap_server, what='Gaia DR3 cone search')
 
 
 def _standardise_gaia_df(tbl):
@@ -176,6 +448,8 @@ def _standardise_gaia_df(tbl):
     """
     import math
     df = tbl.to_pandas()
+    df.columns = [c.lower() for c in df.columns]    # mirrors differ in column-name case
+    df = sanitize_bool_cols(df)
     _c = 2.5 / math.log(10)
 
     for flux_col, ferr_col, err_col in [
@@ -198,57 +472,59 @@ def _standardise_gaia_df(tbl):
     return df.drop(columns=drop_cols, errors='ignore')
 
 
-def query_gaia_qso_candidates(ra_deg, dec_deg, radius_deg, cache_path, redownload=False):
+def query_gaia_qso_candidates(ra_deg, dec_deg, radius_deg, cache_path, redownload=False,
+                              gmag_max=20.5, tap_server=None):
     """
     Download Gaia DR3 QSO candidates within radius_deg of (ra_deg, dec_deg).
 
     Filters on the native in_qso_candidates flag with quality cuts:
-    ruwe < 1.4, ipd_gof_harmonic_amplitude < 0.2, G < 20.5.
+    ruwe < 1.4, ipd_gof_harmonic_amplitude < 0.2, G < gmag_max (default 20.5; fit.py passes --qso-gmax).
     Results are cached at cache_path (gzipped CSV).
     """
     need_download = redownload or not os.path.exists(cache_path)
 
     if not need_download:
         print(f'  Loading cached QSO candidates: {os.path.basename(cache_path)}')
-        df = pd.read_csv(cache_path)
+        df = sanitize_bool_cols(pd.read_csv(cache_path))
         missing = _QSO_REQUIRED_COLS - set(df.columns)
         if missing:
             print(f'  Cache missing columns: {sorted(missing)} — re-downloading...')
             need_download = True
         else:
-            return df
+            return apply_parallax_zeropoint(df, gcol='phot_g_mean_mag', what='QSO candidates')
 
-    from astroquery.gaia import Gaia
-    Gaia.MAIN_GAIA_TABLE = 'gaiadr3.gaia_source'
-    Gaia.ROW_LIMIT = -1
-
+    # in_qso_candidates is a boolean whose ADQL literal differs between mirrors
+    # ('True' on ESA, 1 on DaCHS); joining gaiadr3.qso_candidates is equivalent
+    # (the flag marks membership of that table) and portable.
     query = f"""
-    SELECT source_id, ra, dec,
-           pmra, pmdec, pmra_error, pmdec_error, pmra_pmdec_corr,
-           parallax, parallax_error, parallax_pmra_corr, parallax_pmdec_corr,
-           phot_g_mean_mag, phot_g_mean_flux, phot_g_mean_flux_error,
-           phot_bp_mean_mag, phot_bp_mean_flux, phot_bp_mean_flux_error,
-           phot_rp_mean_mag, phot_rp_mean_flux, phot_rp_mean_flux_error,
-           ruwe
-    FROM gaiadr3.gaia_source
+    SELECT g.source_id, g.ra, g.dec,
+           g.pmra, g.pmdec, g.pmra_error, g.pmdec_error, g.pmra_pmdec_corr,
+           g.parallax, g.parallax_error, g.parallax_pmra_corr, g.parallax_pmdec_corr,
+           g.phot_g_mean_mag, g.phot_g_mean_flux, g.phot_g_mean_flux_error,
+           g.phot_bp_mean_mag, g.phot_bp_mean_flux, g.phot_bp_mean_flux_error,
+           g.phot_rp_mean_mag, g.phot_rp_mean_flux, g.phot_rp_mean_flux_error,
+           g.ruwe, g.nu_eff_used_in_astrometry, g.pseudocolour, g.ecl_lat,
+           g.astrometric_params_solved
+    FROM gaiadr3.gaia_source AS g
+    JOIN gaiadr3.qso_candidates AS q ON q.source_id = g.source_id
     WHERE CONTAINS(
-        POINT('ICRS', ra, dec),
+        POINT('ICRS', g.ra, g.dec),
         CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, {radius_deg:.6f})
     ) = 1
-    AND in_qso_candidates = 'True'
-    AND astrometric_params_solved >= 31
-    AND pmra IS NOT NULL
-    AND pmdec IS NOT NULL
-    AND parallax IS NOT NULL
-    AND ruwe < 1.4
-    AND ipd_gof_harmonic_amplitude < 0.2
-    AND phot_g_mean_mag < 20.5
+    AND g.astrometric_params_solved >= 31
+    AND g.pmra IS NOT NULL
+    AND g.pmdec IS NOT NULL
+    AND g.parallax IS NOT NULL
+    AND g.ruwe < 1.4
+    AND g.ipd_gof_harmonic_amplitude < 0.2
+    AND g.phot_g_mean_mag < {gmag_max:.2f}
     """
 
-    print(f'  Querying Gaia DR3 QSO candidates: centre ({ra_deg:.4f}, {dec_deg:.4f}), '
-          f'r = {radius_deg:.1f}°...')
-    job = Gaia.launch_job_async(query, dump_to_file=False, verbose=False)
-    df  = job.get_results().to_pandas()
+    print(f'  Querying Gaia DR3 QSO candidates ({tap_server or DEFAULT_GAIA_TAP}): centre '
+          f'({ra_deg:.4f}, {dec_deg:.4f}), r = {radius_deg:.1f}°...', flush=True)
+    df = _run_gaia_tap(query, tap_server, what='Gaia QSO-candidate query').to_pandas()
+    df.columns = [c.lower() for c in df.columns]
+    df = sanitize_bool_cols(df)
 
     import math
     _c = 2.5 / math.log(10)
@@ -265,7 +541,33 @@ def query_gaia_qso_candidates(ra_deg, dec_deg, radius_deg, cache_path, redownloa
 
     df.to_csv(cache_path, index=False, compression='gzip')
     print(f'  Downloaded {len(df):,} QSO candidates → {os.path.basename(cache_path)}')
-    return df
+    return apply_parallax_zeropoint(df, gcol='phot_g_mean_mag', what='QSO candidates')
+
+
+def crf3_flags(source_ids, ra_deg=None, dec_deg=None, radius_deg=None, path=None, tap_server=None):
+    """
+    Boolean mask: source is in Gaia-CRF3 (gaiadr3.agn_cross_id, the DR3 sources cross-matched
+    to external AGN catalogues).  ~99% pure and nearly complete for G < 21 QSOs in Gaia; used
+    with MILLIQUAS as the high-purity QSO flag of the joint likelihood.
+    Reads the all-sky id list (config.CRF3_IDS_PATH) or, if missing, queries the cone.
+    """
+    from config import CRF3_IDS_PATH
+    path = path or CRF3_IDS_PATH
+    sid = np.asarray(source_ids, dtype=np.int64)
+    if path and os.path.exists(path):
+        ids = np.load(path)
+        src = f'{len(ids):,} all-sky ids'
+    else:
+        if ra_deg is None:
+            raise FileNotFoundError(f'CRF3 id list {path} missing and no cone given')
+        q = (f"SELECT a.source_id FROM gaiadr3.agn_cross_id AS a JOIN gaiadr3.gaia_source AS g "
+             f"ON g.source_id = a.source_id WHERE 1 = CONTAINS(POINT('ICRS', g.ra, g.dec), "
+             f"CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg}))")
+        ids = np.asarray(_run_gaia_tap(q, tap_server, 'CRF3 cone')['source_id'], dtype=np.int64)
+        src = f'cone query ({len(ids):,} ids)'
+    out = np.isin(sid, ids)
+    print(f'  CRF3 (agn_cross_id) cross-match: {out.sum():,} / {len(sid):,} sources  [{src}]')
+    return out
 
 
 def crossmatch_milliquas(gaia_ra, gaia_dec, milliquas_path=None,
@@ -483,7 +785,30 @@ def compute_qso_surface_density(n_milliquas_clean, n_gaia_all, qso_radius_deg):
     return float(np.sqrt(rho_lower * rho_upper))
 
 
-def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False):
+def register_custom_field(field, values):
+    """
+    Register a field that is not in the LVD (e.g. a synthetic test field).
+
+    *values* uses LVD column names (ra, dec, rhalf[_em/_ep], ellipticity[...],
+    position_angle[...], distance[...], pmra[...], pmdec[...], vlos_sigma[...]).
+    Returns a one-row LVD-shaped DataFrame; LVD_TRANSLATION[field] is set so that
+    load_field_priors / get_radec_center run their normal code on it.
+    """
+    cols = ['key', 'name', 'ra', 'dec']
+    for base in ('rhalf', 'rcore', 'rad_sersic', 'ellipticity', 'position_angle',
+                 'distance', 'pmra', 'pmdec', 'vlos_sigma', 'metallicity'):
+        cols += [base, f'{base}_em', f'{base}_ep']
+    cols += ['vlos_sigma_ul']
+    key = f'custom_{field}'
+    row = {c: np.nan for c in cols}
+    row.update({k: v for k, v in values.items() if k in row})
+    row['key'], row['name'] = key, field
+    LVD_TRANSLATION[field] = key
+    return pd.DataFrame([row])
+
+
+def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False,
+                   apply_quality=True, tap_server=None, csv_path=None):
     """
     Load Gaia DR3 data for *field*, using a local cache when available.
 
@@ -492,9 +817,25 @@ def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False)
     is large enough to include a generous background population without
     relying on any kinematic cuts to define it.
 
-    Falls back to a legacy GaiaHub CSV if a download is not possible.
-    Applies RUWE < 1.4 quality cut before returning.
+    No fallback (2026-10-17): a failed download is a hard error, and a cache lacking any column the corrections
+    need (_GAIA_EXPECTED_COLS: quality cuts, L21 zero point, 6p conditioning, strict cuts) is re-downloaded; if
+    the fresh download still lacks one, that is a hard error too.  Production uses only the data it expects.
+    Applies the RUWE < RUWE_MAX (default 1.4) quality cut before returning.
     """
+    if csv_path is not None:
+        # Prepared catalogue (e.g. a synthetic field) in the cache's column layout.
+        df = sanitize_bool_cols(pd.read_csv(csv_path))
+        missing = _GAIA_REQUIRED_COLS - set(df.columns)
+        if missing:
+            raise ValueError(f'{csv_path} lacks columns {sorted(missing)}')
+        print(f'  Loaded {len(df):,} sources from {csv_path}')
+        if 'ruwe' in df.columns:
+            df = df[df['ruwe'] < RUWE_MAX].reset_index(drop=True)
+        df = _drop_no_g(df)
+        df = apply_parallax_zeropoint(df, what='field stars')
+        df = condition_6p_on_colour(df, what='field stars')
+        return apply_bright_frame_correction(apply_quality_cuts(df) if apply_quality else df)
+
     # Cache lives in the field's output folder for a self-contained run.
     gaia_dir = os.path.join('gal_fitting_results', field)
     os.makedirs(gaia_dir, exist_ok=True)
@@ -509,8 +850,8 @@ def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False)
 
     if not need_download:
         print(f'  Loading cached Gaia data: {cache_name}')
-        df = pd.read_csv(cache_path)
-        missing = _GAIA_REQUIRED_COLS - set(df.columns)
+        df = sanitize_bool_cols(pd.read_csv(cache_path))
+        missing = _GAIA_EXPECTED_COLS - set(df.columns)
         if missing:
             print(f'  Cache missing columns: {sorted(missing)} — re-downloading...')
             need_download = True
@@ -518,40 +859,388 @@ def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False)
     if need_download:
         try:
             ra_c, dec_c = _get_field_center(field, lvd_df)
-            tbl = _query_gaia_dr3(ra_c, dec_c, search_radius_deg)
+            tbl = _query_gaia_dr3(ra_c, dec_c, search_radius_deg, tap_server=tap_server)
             df  = _standardise_gaia_df(tbl)
-            df.to_csv(cache_path, index=False, compression='gzip')
-            print(f'  Downloaded {len(df):,} stars → {cache_path}')
         except Exception as exc:
-            warnings.warn(f'Gaia download failed ({exc}). Trying legacy CSV.')
-            # Fall back to a pre-existing GaiaHub CSV in the old location
-            legacy_dir = os.path.join(GAIA_DATA_PATH, field, 'Gaia')
-            csvs = (
-                sorted(f for f in os.listdir(legacy_dir) if f.endswith('.csv'))
-                if os.path.isdir(legacy_dir) else []
-            )
-            if not csvs:
-                raise RuntimeError(
-                    f'No Gaia data available for field "{field}". '
-                    f'Cache path checked: {cache_path}'
-                ) from exc
-            df = pd.read_csv(os.path.join(legacy_dir, csvs[0]))
-            print(f'  Loaded {len(df):,} stars from legacy CSV {csvs[0]}')
+            raise RuntimeError(f'Gaia DR3 download failed for field "{field}" ({exc}); no fallback '
+                               f'(cache {cache_path} absent or incomplete).  Retry when the TAP service responds.') from exc
+        missing = _GAIA_EXPECTED_COLS - set(df.columns)
+        if missing:
+            raise RuntimeError(f'Gaia DR3 download for "{field}" lacks expected columns {sorted(missing)}')
+        df.to_csv(cache_path, index=False, compression='gzip')
+        with open(cache_path + '.source', 'w') as fh:
+            fh.write(f"mirror {LAST_TAP_SERVER.get('Gaia DR3 cone search', '?')}\n")
+        print(f'  Downloaded {len(df):,} stars → {cache_path} '
+              f"(mirror {LAST_TAP_SERVER.get('Gaia DR3 cone search', '?')})")
 
     if 'ruwe' in df.columns:
         n_before = len(df)
-        df = df[df['ruwe'] < 1.4].reset_index(drop=True)
-        print(f'  RUWE < 1.4: {len(df):,} / {n_before:,} stars kept')
+        df = df[df['ruwe'] < RUWE_MAX].reset_index(drop=True)
+        print(f'  RUWE < {RUWE_MAX:g}: {len(df):,} / {n_before:,} stars kept')
+    df = _drop_no_g(df)
+    df = apply_parallax_zeropoint(df, what='field stars')
+    df = condition_6p_on_colour(df, what='field stars')
+    if apply_quality:
+        df = apply_quality_cuts(df)
+    # last: apply_quality_cuts restores unconditioned 6p astrometry for C* rescues, which would undo an earlier correction
+    return apply_bright_frame_correction(df)
+
+
+APPLY_PARALLAX_ZP = True        # fit.py sets this from --no-parallax-zp
+BRIGHT_FRAME = None             # fit.py --bright-frame-correction: None (off; r4 / r4p) or 'cgb21' (user 11-04, LAB_NOTEBOOK 11-04)
+# Cantat-Gaudin & Brandt 2021 (A&A 649, A124) Table 1: spin (µas/yr) of the Gaia EDR3/DR3 bright (G < 13) reference frame,
+# rows (G_min, G_max, omega_X, omega_Y, omega_Z); transcribed from arXiv:2103.07432v1, checked against their Appendix A function.
+_CGB21 = np.array([[0.0, 9.0, 18.4, 33.8, -11.3], [9.0, 9.5, 14.0, 30.7, -19.4], [9.5, 10.0, 12.8, 31.4, -11.8],
+                   [10.0, 10.5, 13.6, 35.7, -10.5], [10.5, 11.0, 16.2, 50.0, 2.1], [11.0, 11.5, 19.4, 59.9, 0.2],
+                   [11.5, 11.75, 21.8, 64.2, 1.0], [11.75, 12.0, 17.7, 65.6, -1.9], [12.0, 12.25, 21.3, 74.8, 2.1],
+                   [12.25, 12.5, 25.7, 73.6, 1.0], [12.5, 12.75, 27.3, 76.6, 0.5], [12.75, 13.0, 34.9, 68.9, -2.9]])
+
+
+def bright_frame_delta(ra, dec, g):
+    """CG&B 2021 Eq. 5: (DR3 - ICRF) proper-motion offset (mas/yr) of each source; zero for G >= 13 or non-finite G."""
+    g = np.asarray(g, float); w = np.zeros((len(g), 3))
+    for gmin, gmax, wx, wy, wz in _CGB21:
+        s = (g >= gmin) & (g < gmax); w[s] = (wx, wy, wz)
+    a = np.radians(np.asarray(ra, float)); d = np.radians(np.asarray(dec, float))
+    dra = -np.sin(d) * np.cos(a) * w[:, 0] - np.sin(d) * np.sin(a) * w[:, 1] + np.cos(d) * w[:, 2]
+    dde = np.sin(a) * w[:, 0] - np.cos(a) * w[:, 1]
+    return dra / 1e3, dde / 1e3
+
+
+# ab_1120 (gaia-sys 11-18, S22 d / S27; user-approved (iii)): OC-calibrated residual spins on top of CG&B21, referenced to G >= 14.5 members
+# (checks_1117/gh/s14i/s22_joint.log, J2 all-OC fit, µas/yr): extra spin at G < 13 and a ramp spin x (14.5 - G)/1.5 at 13 <= G < 14.5.
+_J2_EXTRA = np.array([6.7, 12.6, -11.0]); _J2_RAMP = np.array([-19.0, -3.1, -4.1])
+
+
+def j2_extra_delta(ra, dec, g):
+    """J2 residual (DR3 - ICRF) PM offset (mas/yr) on top of CG&B21; zero for G >= 14.5 or non-finite G."""
+    g = np.asarray(g, float); gg = np.where(np.isfinite(g), g, 99.0)
+    w = (gg < 13)[:, None] * _J2_EXTRA[None] + (((gg >= 13) & (gg < 14.5)) * np.clip((14.5 - gg) / 1.5, 0, 1))[:, None] * _J2_RAMP[None]
+    a = np.radians(np.asarray(ra, float)); d = np.radians(np.asarray(dec, float))
+    dra = -np.sin(d) * np.cos(a) * w[:, 0] - np.sin(d) * np.sin(a) * w[:, 1] + np.cos(d) * w[:, 2]
+    dde = np.sin(a) * w[:, 0] - np.cos(a) * w[:, 1]
+    return dra / 1e3, dde / 1e3
+
+
+def apply_bright_frame_correction(df, gcol='gmag', what='field stars'):
+    """
+    BRIGHT_FRAME == 'cgb21': subtract the Cantat-Gaudin & Brandt (2021) bright-frame spin from the proper motions of G < 13
+    sources (pm_ICRF = pm_DR3 - delta; raw values kept in pmra_preframe / pmdec_preframe).  The HR24 open clusters measure
+    the same spin relative to their faint members (checks_1104/spin, LAB_NOTEBOOK 11-04); the kernel-v3 real4 calibration
+    inputs carry this correction.  Applied last in load_gaia_data (after the 6p conditioning and quality cuts).
+    """
+    if BRIGHT_FRAME is None or 'pmra_preframe' in df.columns:
+        return df
+    if BRIGHT_FRAME not in ('cgb21', 'cgb21j2'):
+        raise ValueError(f'unknown bright-frame correction {BRIGHT_FRAME!r}')
+    dra, dde = bright_frame_delta(df['ra'], df['dec'], df[gcol])
+    if BRIGHT_FRAME == 'cgb21j2':
+        _ja, _jd = j2_extra_delta(df['ra'], df['dec'], df[gcol]); dra = np.asarray(dra) + _ja; dde = np.asarray(dde) + _jd
+        print(f'  + J2 residual spins (OC-calibrated, S22): {int(np.sum((_ja != 0) | (_jd != 0))):,} sources with G < 14.5')
+    hit = (dra != 0) | (dde != 0)
+    df = df.copy()
+    df['pmra_preframe'] = df['pmra']; df['pmdec_preframe'] = df['pmdec']
+    df['pmra'] = df['pmra'] - dra; df['pmdec'] = df['pmdec'] - dde
+    amp = np.hypot(dra, dde)[hit] * 1e3
+    print(f'  Bright-frame correction (Cantat-Gaudin & Brandt 2021) applied to {hit.sum():,}/{len(df):,} {what} with G < 13'
+          + (f': |Δµ| median {np.median(amp):.1f}, max {amp.max():.1f} µas/yr' if hit.any() else ''))
     return df
+CONDITION_6P = True             # fit.py sets this from --pseudocolour-conditioning
+CONDITION_6P_MODE = 'mean-preserving'   # exact per-bin weighted-mean preservation (2026-10-21); 'median-centred' = the
+                                        # r2 behaviour (median-Δν centring only); 'full' shifts the 6p mean (reference-dependent)
+NU_FORMULA_SCATTER = 0.02       # µm⁻¹: scatter of ν_eff(BP−RP) about the true effective wavenumber
+
+
+def nu_eff_from_bp_rp(bp_rp):
+    """Effective wavenumber (µm⁻¹) from BP−RP, Lindegren et al. (2021, A&A 649, A2):
+    ν = 1.76 − (1.61/π) atan(0.531 (BP−RP))."""
+    return 1.76 - (1.61 / np.pi) * np.arctan(0.531 * np.asarray(bp_rp, float))
+
+
+def condition_6p_on_colour(df, what='sources'):
+    """
+    Six-parameter solutions fit the pseudocolour together with the astrometry, so their PM and
+    parallax errors are correlated with the pseudocolour error.  Condition (pmra, pmdec, parallax)
+    on the photometric colour, ν_phot = ν_eff(BP−RP) with variance (dν/dC σ_C)² + NU_FORMULA_SCATTER²:
+        x_c = x − C_xν / (σ_ν² + σ_p²) · (ν_pseudo − ν_phot),   C_c = C − C_xν C_νx / (σ_ν² + σ_p²).
+    (Lindegren+2021 recommend external colour information for 6p sources.)  In the member samples
+    the PM residual tracks ν_pseudo − ν_phot at 0.6–0.8 mas/yr per µm⁻¹ in µδ (5.7–12.9σ).
+    Raw values are kept as <col>_raw.  Needs the pseudocolour correlation columns (re-download).
+    """
+    need = ['pseudocolour', 'pseudocolour_error', 'parallax_pseudocolour_corr', 'pmra_pseudocolour_corr',
+            'pmdec_pseudocolour_corr', 'astrometric_params_solved', 'bp_rp']
+    if not CONDITION_6P:
+        return df
+    missing = [c for c in need if c not in df.columns]
+    if missing:
+        print(f'  WARNING: 6p pseudocolour conditioning skipped for {what} (columns {missing} missing; use --redownload)')
+        return df
+    df = df.copy()
+    six = (df['astrometric_params_solved'].to_numpy() == 95)
+    br = df['bp_rp'].to_numpy(float)
+    ok = six & np.isfinite(br) & np.isfinite(df['pseudocolour'].to_numpy(float)) \
+        & np.isfinite(df['pseudocolour_error'].to_numpy(float))
+    for c in ('pmra', 'pmdec', 'parallax', 'pmra_error', 'pmdec_error', 'parallax_error',
+              'pmra_pmdec_corr', 'parallax_pmra_corr', 'parallax_pmdec_corr'):
+        df[c] = df[c].astype('float64')            # TAP returns some as float32; no lossy setitem
+        df[c + '_raw'] = df[c]
+    if not ok.any():
+        return df
+    idx = np.where(ok)[0]
+    br_err = df['bp_rp_error'].to_numpy(float)[idx] if 'bp_rp_error' in df.columns else np.full(len(idx), 0.05)
+    br_err = np.nan_to_num(br_err, nan=0.05)
+    dnudc = -(1.61 / np.pi) * 0.531 / (1.0 + (0.531 * br[idx])**2)
+    var_p = (dnudc * br_err)**2 + NU_FORMULA_SCATTER**2
+    nu_ps = df['pseudocolour'].to_numpy(float)[idx]
+    s_nu = df['pseudocolour_error'].to_numpy(float)[idx]
+    nu_ref = nu_eff_from_bp_rp(br[idx])
+    # Empirical calibration of the colour reference against this field's 5p stars: Gaia's own
+    # nu_eff (computed from earlier photometry) differs from ν(DR3 BP−RP) by up to a few
+    # 0.01 µm⁻¹ for faint stars, and an uncorrected offset shifts the mean 6p PM (slope × offset).
+    five = (df['astrometric_params_solved'].to_numpy() == 31) & np.isfinite(br) \
+        & np.isfinite(df['nu_eff_used_in_astrometry'].to_numpy(float))
+    if five.sum() >= 50:
+        g = df['gmag'].to_numpy(float) if 'gmag' in df.columns else df['phot_g_mean_mag'].to_numpy(float)
+        off5 = df['nu_eff_used_in_astrometry'].to_numpy(float)[five] - nu_eff_from_bp_rp(br[five])
+        cb, gb = np.array([-1, 0.5, 0.9, 1.2, 1.6, 2.2, 10]), np.array([0, 18.5, 19.5, 20.2, 30])
+        glob_off = float(np.median(off5)); off = np.full(len(idx), glob_off)
+        c5, g5 = br[five], g[five]; c6, g6 = br[idx], g[idx]
+        for i in range(len(cb) - 1):
+            for j in range(len(gb) - 1):
+                in5 = (c5 >= cb[i]) & (c5 < cb[i + 1]) & (g5 >= gb[j]) & (g5 < gb[j + 1])
+                in6 = (c6 >= cb[i]) & (c6 < cb[i + 1]) & (g6 >= gb[j]) & (g6 < gb[j + 1])
+                if in5.sum() >= 20 and in6.any():
+                    off[in6] = np.median(off5[in5])
+        nu_ref = nu_ref + off
+        var_p = var_p + (1.4826 * np.median(np.abs(off5 - glob_off)))**2 / max(five.sum() / 50.0, 1.0)
+        cal = f'reference calibrated on {five.sum():,} 5p stars (global offset {glob_off:+.4f} µm⁻¹)'
+    else:
+        cal = 'reference uncalibrated (< 50 5p stars)'
+    dnu = nu_ps - nu_ref
+    if CONDITION_6P_MODE in ('mean-preserving', 'median-centred'):
+        # Remove only the per-star coupling: subtract the median Δν of the 6p sources in each
+        # colour x G bin, so the 6p mean PM is preserved in every CMD region.  The bulk shift of
+        # the full version depends on the colour reference at the 0.02-0.05 µm⁻¹ level for faint
+        # crowded stars (Leo I: 0.014 mas/yr in µδ between two references); any 6p mean offset is
+        # left to the model (joint.build_joint_model pm6p_offset, constrained by the 5p members).
+        g6 = (df['gmag'].to_numpy(float) if 'gmag' in df.columns else df['phot_g_mean_mag'].to_numpy(float))[idx]
+        c6 = br[idx]
+        cb, gb = np.array([-1, 0.5, 0.9, 1.2, 1.6, 2.2, 10]), np.array([0, 18.5, 19.5, 20.2, 30])
+        med_all = float(np.median(dnu))
+        centre = np.full(len(idx), med_all)
+        for i in range(len(cb) - 1):
+            for j in range(len(gb) - 1):
+                m = (c6 >= cb[i]) & (c6 < cb[i + 1]) & (g6 >= gb[j]) & (g6 < gb[j + 1])
+                if m.sum() >= 20:
+                    centre[m] = np.median(dnu[m])
+        dnu = dnu - centre
+        cal = cal + '; mean-preserving (per-bin median Δν removed)'
+    names = ['pmra', 'pmdec', 'parallax']
+    x = np.column_stack([df[n].to_numpy(float)[idx] for n in names])
+    e = np.column_stack([df[n + '_error'].to_numpy(float)[idx] for n in names])
+    r_nu = np.column_stack([np.nan_to_num(df[f'{n}_pseudocolour_corr'].to_numpy(float)[idx]) for n in names])
+    C_xnu = r_nu * e * s_nu[:, None]
+    denom = s_nu**2 + var_p
+    xc = x - C_xnu * (dnu / denom)[:, None]
+    if CONDITION_6P_MODE == 'mean-preserving':
+        # EXACT mean preservation (2026-10-21, LAB_NOTEBOOK 2.39): the median-Δν centring alone left a net mean shift
+        # (per-star coefficients C_xν/denom vary and correlate with Δν; median ≠ mean) — Fornax: the 6p members moved
+        # −14 ± 4 µas/yr in µα* relative to the 5p members.  Subtract the inverse-variance-weighted mean shift in each
+        # colour x G bin (same bins; sources outside any ≥ 20-source bin form one group), so every bin's weighted mean
+        # PM / parallax is unchanged while the per-star pseudocolour-correlated noise is still removed.
+        sh = xc - x; wv = 1.0 / e**2
+        grp = np.full(len(idx), -1)
+        k_ = 0
+        for i in range(len(cb) - 1):
+            for j in range(len(gb) - 1):
+                m = (c6 >= cb[i]) & (c6 < cb[i + 1]) & (g6 >= gb[j]) & (g6 < gb[j + 1])
+                if m.sum() >= 20:
+                    grp[m] = k_; k_ += 1
+        for gv in np.unique(grp):
+            m = grp == gv
+            sh[m] -= np.sum(wv[m] * sh[m], 0) / np.sum(wv[m], 0)
+        xc = x + sh
+        cal = cal.replace('mean-preserving (per-bin median Δν removed)', 'mean-preserving (exact per-bin weighted mean)')
+    C = np.zeros((len(idx), 3, 3))
+    for i in range(3):
+        C[:, i, i] = e[:, i]**2
+    pairs = {(0, 1): 'pmra_pmdec_corr', (0, 2): 'parallax_pmra_corr', (1, 2): 'parallax_pmdec_corr'}
+    for (i, j), col in pairs.items():
+        C[:, i, j] = C[:, j, i] = np.nan_to_num(df[col].to_numpy(float)[idx]) * e[:, i] * e[:, j]
+    Cc = C - np.einsum('ni,nj->nij', C_xnu, C_xnu) / denom[:, None, None]
+    ec = np.sqrt(np.clip(np.einsum('nii->ni', Cc), 1e-12, None))
+    rows = df.index[idx]
+    for k, n in enumerate(names):
+        df.loc[rows, n] = xc[:, k]
+        df.loc[rows, n + '_error'] = ec[:, k]
+    for (i, j), col in pairs.items():
+        df.loc[rows, col] = Cc[:, i, j] / (ec[:, i] * ec[:, j])
+    shift = xc - x
+    print(f'  6p pseudocolour conditioning ({what}): {len(idx):,} sources, {cal}; Δν = ν_pseudo − ν_ref median '
+          f'{np.median(dnu):+.4f} µm⁻¹; PM shifts rms ({1e3 * np.sqrt(np.mean(shift[:, 0]**2)):.1f}, '
+          f'{1e3 * np.sqrt(np.mean(shift[:, 1]**2)):.1f}) µas/yr, mean ({1e3 * np.mean(shift[:, 0]):+.1f}, '
+          f'{1e3 * np.mean(shift[:, 1]):+.1f}) µas/yr; PM errors reduced by a median '
+          f'({100 * (1 - np.median(ec[:, 0] / e[:, 0])):.1f}%, {100 * (1 - np.median(ec[:, 1] / e[:, 1])):.1f}%)')
+    return df
+
+
+_ZP_COLS = ('nu_eff_used_in_astrometry', 'pseudocolour', 'ecl_lat', 'astrometric_params_solved')
+
+
+def apply_parallax_zeropoint(df, gcol='gmag', what='sources'):
+    """
+    Subtract the Lindegren et al. (2021b) Gaia (E)DR3 parallax zero point (gaiadr3-zeropoint
+    package) from df['parallax'], keeping the raw value in 'parallax_raw'.  Inputs are clipped
+    to the calibration ranges (G 6-21; nu_eff 1.1-1.9 for 5p; pseudocolour 1.24-1.72 for 6p),
+    as the authors recommend instead of extrapolating.  The typical zero point (-0.02 to
+    -0.04 mas) is comparable to the parallaxes of the dwarfs themselves and enters the QSO
+    (parallax = 0) likelihood directly.  No-op (with a warning) if the columns are missing.
+    """
+    if not APPLY_PARALLAX_ZP or 'parallax_raw' in df.columns:
+        return df
+    if any(c not in df.columns for c in _ZP_COLS):
+        print(f'  WARNING: parallax zero point not applied to {what} (columns '
+              f'{[c for c in _ZP_COLS if c not in df.columns]} missing; use --redownload)')
+        return df
+    import warnings
+    from zero_point import zpt
+    zpt.load_tables()
+    # clip strictly INSIDE the calibration ranges: the package returns NaN for values exactly
+    # on a boundary (36% of NGC 300's 6p sources had pseudocolour clipped to 1.24/1.72)
+    eps = 1e-4
+    g = np.clip(df[gcol].to_numpy(float), 6.0 + eps, 21.0 - eps)
+    sol = df['astrometric_params_solved'].to_numpy(float)
+    nu = np.clip(df['nu_eff_used_in_astrometry'].to_numpy(float), 1.1 + eps, 1.9 - eps)
+    pc = np.clip(df['pseudocolour'].to_numpy(float), 1.24 + eps, 1.72 - eps)
+    nu = np.where(sol == 31, nu, np.nan); pc = np.where(sol == 95, pc, np.nan)
+    ok = np.isfinite(g) & ((sol == 31) & np.isfinite(nu) | (sol == 95) & np.isfinite(pc)) \
+        & np.isfinite(df['ecl_lat'].to_numpy(float))
+    zp = np.zeros(len(df))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        zp[ok] = zpt.get_zpt(g[ok], nu[ok], pc[ok], df['ecl_lat'].to_numpy(float)[ok],
+                             sol[ok].astype(int), _warnings=False)
+    # any remaining NaN: median zero point of the same solution type (reported)
+    bad = ok & ~np.isfinite(zp)
+    for st in (31, 95):
+        good_st = ok & np.isfinite(zp) & (sol == st)
+        fill = (bad & (sol == st))
+        if fill.any():
+            zp[fill] = np.median(zp[good_st]) if good_st.any() else 0.0
+    zp[~np.isfinite(zp)] = 0.0
+    if bad.any():
+        print(f'    ({bad.sum()} {what} with an undefined zero point given the median of their solution type)')
+    df = df.copy()
+    df['parallax_raw'] = df['parallax']
+    df['parallax_zp'] = zp
+    df['parallax'] = df['parallax'] - zp
+    print(f'  Parallax zero point (Lindegren+2021b) applied to {ok.sum():,}/{len(df):,} {what}: '
+          f'median {np.median(zp[ok]) * 1e3:+.1f} uas (range {np.percentile(zp[ok], 5) * 1e3:+.1f} '
+          f'to {np.percentile(zp[ok], 95) * 1e3:+.1f})')
+    return df
+
+
+def _drop_no_g(df):
+    """Drop sources without G photometry: a few DR3 sources have 5/6-parameter astrometry
+    but no (or rejected) G-band photometry; they carry no CMD information."""
+    bad = ~np.isfinite(df['gmag'].to_numpy(dtype=float))
+    if bad.any():
+        print(f'  Dropped {bad.sum():,} sources without G photometry')
+    return df[~bad].reset_index(drop=True)
+
+
+def corrected_bp_rp_excess(excess, bp_rp):
+    """C* of Riello et al. (2021), eq. 6 / Table 2."""
+    x = np.asarray(bp_rp, dtype=float)
+    c = np.full_like(x, np.nan)
+    lo  = x < 0.5
+    mid = (x >= 0.5) & (x < 4.0)
+    hi  = x >= 4.0
+    c[lo]  = 1.154360 + 0.033772 * x[lo] + 0.032277 * x[lo]**2
+    c[mid] = (1.162004 + 0.011464 * x[mid] + 0.049255 * x[mid]**2
+              - 0.005879 * x[mid]**3)
+    c[hi]  = 1.057572 + 0.140537 * x[hi]
+    return np.asarray(excess, dtype=float) - c
+
+
+def apply_quality_cuts(df):
+    """
+    Remove sources whose photometry or astrometry is unreliable for the CMD
+    prior and the kinematic mixture: BP/RP flux excess (|C*| beyond
+    QUALITY_CSTAR_NSIGMA sigma_C*(G)), astrometric excess noise, multi-peaked
+    image parameters, and a high DSC galaxy probability.  Each cut is skipped
+    if its column is absent; NaN values pass (e.g. no BP/RP photometry, since
+    such stars carry no CMD information anyway).
+    """
+    missing = [c for c in _GAIA_QUALITY_COLS if c not in df.columns]
+    if missing:
+        print(f'  WARNING: quality columns {missing} not in the Gaia cache; '
+              f'those cuts are skipped (use --redownload to refresh).')
+    keep = np.ones(len(df), dtype=bool)
+    phot_bad = np.zeros(len(df), dtype=bool)       # photometric flags (C*, blend): colour contaminated
+    report = []
+    if 'phot_bp_rp_excess_factor' in df.columns:
+        cstar = corrected_bp_rp_excess(df['phot_bp_rp_excess_factor'], df['bp_rp'])
+        g     = df['gmag'].to_numpy(dtype=float)
+        sig_c = 0.0059898 + 8.817481e-12 * g**7.618399
+        bad   = np.isfinite(cstar) & (np.abs(cstar) > QUALITY_CSTAR_NSIGMA * sig_c)
+        phot_bad |= bad; report.append(f'C* {bad.sum():,}')
+    for col, thr, lab in [('astrometric_excess_noise_sig', QUALITY_AEN_SIG_MAX, 'AEN_sig'),
+                          ('ipd_frac_multi_peak', QUALITY_IPD_MULTI_MAX, 'ipd_multi'),
+                          ('classprob_dsc_combmod_galaxy', QUALITY_GALAXY_PROB_MAX, 'P_gal')]:
+        if col in df.columns:
+            v   = df[col].to_numpy(dtype=float)
+            bad = np.isfinite(v) & (v > thr)
+            keep &= ~bad; report.append(f'{lab} {bad.sum():,}')
+    if _strict_on():
+        miss = [c for c in _GAIA_STRICT_COLS if c not in df.columns]
+        if miss:
+            raise RuntimeError(f'strict quality cuts need {miss} (use --redownload)')
+        if QUALITY_IPD_GOF_MAX is not None:
+            v = df['ipd_gof_harmonic_amplitude'].to_numpy(dtype=float)
+            bad = np.isfinite(v) & (v > QUALITY_IPD_GOF_MAX)
+            keep &= ~bad; report.append(f'ipd_gof {bad.sum():,}')
+        if QUALITY_VIS_MIN is not None:
+            v = df['visibility_periods_used'].to_numpy(dtype=float)
+            bad = ~(v >= QUALITY_VIS_MIN)
+            keep &= ~bad; report.append(f'vis_periods {bad.sum():,}')
+        if QUALITY_BLEND_MAX is not None:
+            nb = df['phot_bp_n_blended_transits'].to_numpy(float) + df['phot_rp_n_blended_transits'].to_numpy(float)
+            no = df['phot_bp_n_obs'].to_numpy(float) + df['phot_rp_n_obs'].to_numpy(float)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                beta = np.where(no > 0, nb / no, np.nan)
+            bad = np.isfinite(beta) & (beta > QUALITY_BLEND_MAX)      # no BP/RP: passes (no CMD information)
+            phot_bad |= bad; report.append(f'blend {bad.sum():,}')
+    df = df.copy()
+    df['colour_masked'] = False
+    rescue = keep & phot_bad
+    if QUALITY_CSTAR_AS_MISSING_COLOUR and rescue.any():
+        for c in _COLOUR_COLS:
+            if c in df.columns:
+                df[c] = df[c].astype('float64'); df.loc[rescue, c] = np.nan
+        six = rescue & (df['astrometric_params_solved'].to_numpy() == 95) if 'astrometric_params_solved' in df else rescue & False
+        n6 = 0
+        if six.any() and all(c + '_raw' in df.columns for c in _COND_6P_COLS):
+            for c in _COND_6P_COLS:
+                df.loc[six, c] = df.loc[six, c + '_raw']
+            n6 = int(six.sum())
+        df.loc[rescue, 'colour_masked'] = True
+        report.append(f'kept with colour masked {rescue.sum():,} ({n6:,} 6p unconditioned)')
+    else:
+        keep &= ~phot_bad
+    if report:
+        print(f'  Quality cuts removed {(~keep).sum():,} / {len(df):,} '
+              f'(C*/AEN/ipd/galaxy flags overlap: {", ".join(report)})')
+    return df[keep].reset_index(drop=True)
 
 
 def get_radec_center(field, lvd_df):
     """Return (ra, dec) centre for *field* from the LVD catalog."""
     if field == 'Sagittarius_dSph':
         return SAGITTARIUS_RADEC_CENTER.copy()
-    lvd_key = LVD_TRANSLATION.get(field)
+    lvd_key = lvd_key_for(field, lvd_df)
     if lvd_key is None:
-        raise ValueError(f'Field "{field}" not found in LVD_TRANSLATION.')
+        raise ValueError(f'Field "{field}" is neither an LVD key / name nor in the LVD_TRANSLATION alias table.')
     row = lvd_df.loc[lvd_df['key'] == lvd_key]
     if row.empty:
         raise ValueError(f'LVD key "{lvd_key}" not found in catalog.')
@@ -559,9 +1248,9 @@ def get_radec_center(field, lvd_df):
 
 
 def _read_lvd_row(field, lvd_df):
-    lvd_key = LVD_TRANSLATION.get(field)
+    lvd_key = lvd_key_for(field, lvd_df)
     if lvd_key is None:
-        raise ValueError(f'Field "{field}" not found in LVD_TRANSLATION.')
+        raise ValueError(f'Field "{field}" not found in the LVD.')
     row = lvd_df.loc[lvd_df['key'] == lvd_key]
     if row.empty:
         raise ValueError(f'LVD key "{lvd_key}" not found in catalog.')
@@ -587,8 +1276,8 @@ def load_field_priors(field, lvd_df):
     # Proper motion
     pmra_info  = row[['pmra',  'pmra_em',  'pmra_ep']].to_numpy()[0]
     pmdec_info = row[['pmdec', 'pmdec_em', 'pmdec_ep']].to_numpy()[0]
-    if field == 'Leo_I':
-        pmra_info, pmdec_info = pmdec_info, pmra_info
+    # (A Leo_I-specific pmra/pmdec swap used to live here, for an old LVD release with
+    #  the columns transposed; the current LVD values (-0.063, -0.111) are in order.)
 
     mean_pm = np.array([pmra_info[0], pmdec_info[0]])
     with warnings.catch_warnings():
@@ -602,6 +1291,15 @@ def load_field_priors(field, lvd_df):
     dist_info     = row[['distance', 'distance_em', 'distance_ep']].to_numpy()[0]
     mean_dist     = dist_info[0]
     mean_dist_err = np.nanmean(dist_info[1:])
+
+    # 11-24 (src_v6_dmerr): LVD leaves distance_em / _ep empty or 0 for most globular clusters but gives distance_modulus_em / _ep;
+    # use that error instead of the 10 % of the parallax below (which widened the CMD templates by 0.22 mag and set the sigma_plx prior).
+    if np.isfinite(mean_dist) and (not np.isfinite(mean_dist_err) or mean_dist_err == 0):
+        _dm = row[['distance_modulus_em', 'distance_modulus_ep']].to_numpy(float)[0]
+        _dm = _dm[np.isfinite(_dm) & (_dm > 0)]
+        if len(_dm):
+            mean_dist_err = mean_dist * np.log(10) / 5 * float(_dm.mean())
+            print(f'  Distance error from the LVD distance modulus error {_dm.mean():.3f} mag ({100 * mean_dist_err / mean_dist:.1f} %)')
 
     mean_parallax     = 1.0 / mean_dist if np.isfinite(mean_dist) else 0.0
     mean_parallax_err = mean_dist_err / mean_dist**2 if np.isfinite(mean_dist) else 0.1
@@ -623,7 +1321,10 @@ def load_field_priors(field, lvd_df):
             + (mean_dist_err * mean_vlos_sig / (PM_TO_VEL_FACT * mean_dist**2))**2
         )
     else:
-        vlos_implied_pm_sig     = 10.0 / (PM_TO_VEL_FACT * mean_dist) if np.isfinite(mean_dist) else 0.1
+        # no LVD dispersion: 10 km/s for galaxies, 5 km/s for star clusters
+        _is_cluster = ('confirmed_galaxy' in row.columns and float(np.nan_to_num(row['confirmed_galaxy'].values[0], nan=1)) == 0)
+        _sig_default = 5.0 if _is_cluster else 10.0
+        vlos_implied_pm_sig     = _sig_default / (PM_TO_VEL_FACT * mean_dist) if np.isfinite(mean_dist) else 0.1
         vlos_implied_pm_sig_err = vlos_implied_pm_sig
 
     # Morphology
@@ -639,10 +1340,12 @@ def load_field_priors(field, lvd_df):
     if not np.isfinite(pa_err):
         pa_err = 45.0
 
-    # Half-light radius: try rcore → rhalf → rad_sersic
+    # Half-light radius: rhalf → rad_sersic → rcore.  rcore (King core radius)
+    # is only a last resort: it is not a half-light radius and can differ from
+    # it by ~40% (Draco, Sculptor).  Same order as _auto_search_radius_deg.
     rhalf_mean = np.nan
     rhalf_err  = np.nan
-    for key in ['rcore', 'rhalf', 'rad_sersic']:
+    for key in ['rhalf', 'rad_sersic', 'rcore']:
         info = row[[key, f'{key}_em', f'{key}_ep']].to_numpy()[0]
         if np.isfinite(info[0]):
             rhalf_mean = info[0]
@@ -657,6 +1360,12 @@ def load_field_priors(field, lvd_df):
     gmag_limit = GMAG_LIMITS.get(field, None)
     if gmag_limit is None:
         gmag_limit = -10000.0
+
+    metallicity = np.nan
+    for col in ('metallicity', 'metallicity_spectroscopic', 'metallicity_photometric'):
+        if col in row.columns and np.isfinite(float(row[col].values[0])):
+            metallicity = float(row[col].values[0])
+            break
 
     pm_and_para_mean      = np.array([mean_pm[0], mean_pm[1], mean_parallax])
     pm_and_para_mean_scatters = np.array([PRIOR_MEAN_UNCERT, PRIOR_MEAN_UNCERT,
@@ -680,6 +1389,7 @@ def load_field_priors(field, lvd_df):
         gmag_limit                = gmag_limit,
         pm_and_para_mean          = pm_and_para_mean,
         pm_and_para_mean_scatters = pm_and_para_mean_scatters,
+        metallicity               = metallicity,
     )
 
 
@@ -751,7 +1461,7 @@ def compute_kinematics(gaia_df, priors):
     mean_pm_err               = priors['mean_pm_err']
     mean_parallax_err         = priors['mean_parallax_err']
     pm_and_para_sys_errs      = np.array([PM_SYS_ERR, PM_SYS_ERR, PARALLAX_SYS_ERR])
-    pm_and_para_mean_errs     = np.array([mean_pm_err[0], mean_pm_err[0], mean_parallax_err])
+    pm_and_para_mean_errs     = np.array([mean_pm_err[0], mean_pm_err[1], mean_parallax_err])
 
     inflated_covs = (GAIA_MEAN_INFLATE**2 * pm_and_para_covs
                      + np.eye(3) * (pm_and_para_mean_errs * 2)**2
@@ -877,7 +1587,8 @@ def load_bp3m_data(bp3m_dir):
         raise FileNotFoundError(
             f'BP3M stellar_astrometry.csv not found: {csv_path}')
 
-    df = pd.read_csv(csv_path)
+    # Gaia source IDs exceed 2^53: never let them pass through float64.
+    df = pd.read_csv(csv_path, dtype={'Gaia_id': 'Int64'})
 
     pmra_arr = df['pmra_bp3m'].to_numpy(dtype=float)
     has_bp3m = (df['n_hst_used'].to_numpy(dtype=int) > 0) & np.isfinite(pmra_arr)
@@ -1121,7 +1832,8 @@ def compute_background_stats(pm_and_paras, r_ell, has_pms,
         # Try the requested threshold; lower it progressively if too few stars.
         used_threshold = spatial_threshold
         good_backgrounds = (r_ell >= used_threshold) & valid_pm
-        for fallback in np.arange(GAIA_BG_SPATIAL_THRESHOLD,1-1e-10,-0.5).astype(float):
+        for fallback in np.arange(GAIA_BG_SPATIAL_THRESHOLD, GAIA_BG_MIN_THRESHOLD - 1e-10,
+                                  -0.5).astype(float):
             if good_backgrounds.sum() >= GAIA_BG_MIN_STARS:
                 break
             if fallback < used_threshold:
@@ -1148,3 +1860,255 @@ def compute_background_stats(pm_and_paras, r_ell, has_pms,
     ])
 
     return background_mu, background_cov, background_errs, background_rhos, good_backgrounds
+
+
+# ---------------------------------------------------------------------------
+# MW background kinematic model (GMM or extreme deconvolution, optional G bins)
+# ---------------------------------------------------------------------------
+
+def xd_fit(X, S, n_components=5, n_iter=300, tol=1e-6, reg=1e-6, seed=42, w=None):
+    """
+    Extreme-deconvolution GMM (Bovy, Hogg & Roweis 2011) by EM.
+
+    Models the *intrinsic* distribution: y_i ~ sum_k a_k N(m_k, V_k + S_i).
+
+    X : (N, D) observations;  S : (N, D, D) per-point measurement covariances.
+    Initialised from an sklearn GMM of the observed points (whose covariances
+    are then shrunk by the median S so the start is roughly deconvolved).
+    Returns means (K, D), intrinsic covariances V (K, D, D), weights (K,).
+    w (src_v8_dev --bg-train-weight first-pass): optional (N,) non-negative point weights (weighted EM: responsibilities x w;
+    convergence on the weighted mean log-likelihood).  The sklearn initialisation stays unweighted.  None: unchanged code path.
+    """
+    from sklearn.mixture import GaussianMixture
+    N, D = X.shape
+    K = min(n_components, max(1, N // 10))
+    gm = GaussianMixture(n_components=K, covariance_type='full',
+                         random_state=seed, n_init=3, max_iter=200).fit(X)
+    m, a = gm.means_.copy(), gm.weights_.copy()
+    S_med = np.median(S, axis=0)
+    V = np.empty((K, D, D))
+    for k in range(K):
+        vals, vecs = np.linalg.eigh(gm.covariances_[k] - S_med)
+        V[k] = (vecs * np.maximum(vals, 1e-4 * np.max(np.abs(vals)))) @ vecs.T
+    I = np.eye(D)
+    prev = -np.inf
+    for it in range(n_iter):
+        T     = V[None, :, :, :] + S[:, None, :, :]                 # (N,K,D,D)
+        Tinv  = np.linalg.inv(T)
+        _, ld = np.linalg.slogdet(T)                                # (N,K)
+        delta = X[:, None, :] - m[None, :, :]                       # (N,K,D)
+        maha  = np.einsum('nki,nkij,nkj->nk', delta, Tinv, delta)
+        logp  = np.log(np.maximum(a, 1e-300))[None, :] - 0.5 * (D * np.log(2 * np.pi) + ld + maha)
+        lse   = np.logaddexp.reduce(logp, axis=1)
+        r     = np.exp(logp - lse[:, None])                         # (N,K)
+        if w is not None:                                           # src_v8_dev weighted EM
+            r = r * np.asarray(w, float)[:, None]
+            mean_ll = float(np.sum(np.asarray(w, float) * lse) / np.sum(w))
+        else:
+            mean_ll = lse.mean()
+        # E-step conditional moments of the intrinsic value
+        VT    = np.einsum('kij,nkjl->nkil', V, Tinv)                # V_k T^-1
+        b     = m[None, :, :] + np.einsum('nkij,nkj->nki', VT, delta)
+        B     = V[None, :, :, :] - np.einsum('nkij,kjl->nkil', VT, V)
+        # M-step
+        rk    = r.sum(axis=0) + 1e-300
+        a     = rk / N if w is None else rk / float(np.sum(w))
+        m     = np.einsum('nk,nki->ki', r, b) / rk[:, None]
+        db    = b - m[None, :, :]
+        V     = (np.einsum('nk,nki,nkj->kij', r, db, db)
+                 + np.einsum('nk,nkij->kij', r, B)) / rk[:, None, None] + reg * I
+        if np.abs(mean_ll - prev) < tol:
+            break
+        prev = mean_ll
+    return m, V, a
+
+
+def fit_background_model(pm_and_paras, pm_and_para_covs, gmags, good_backgrounds,
+                         n_components=5, kind='gmm', n_mag_bins=1):
+    """
+    Fit the MW background kinematic model to the spatially selected background.
+
+    kind='gmm' reproduces the original behaviour: an sklearn GMM of the
+    *observed* (error-convolved) distribution, whose covariances are used as-is
+    for every star.  kind='xd' fits the *intrinsic* distribution with extreme
+    deconvolution, using GAIA_MEAN_INFLATE^2 S_i + diag(PM_SYS_ERR, PM_SYS_ERR,
+    PARALLAX_SYS_ERR)^2 as the measurement covariance; the GMM then convolves
+    each component with that star's own k(G)^2 S_i + S_floor.
+
+    n_mag_bins > 1 splits the background into G-quantile bins and fits one
+    mixture per bin, so faint (large-error, distant) and bright background
+    stars are not forced to share one PM distribution.
+
+    Returns a dict:
+        kind, convolve (bool), edges (B+1,), means (B,K,3), covs (B,K,3,3),
+        weights (B,K), S_typical (B,3,3) — median measurement covariance per
+        bin (used only to draw XD components in observed space in plots).
+    """
+    ok = good_backgrounds & np.all(np.isfinite(pm_and_paras), axis=1)
+    G  = np.asarray(gmags, dtype=float)
+    ok &= np.isfinite(G) | (n_mag_bins == 1)
+    B  = max(1, int(n_mag_bins))
+    if B > 1:
+        inner = np.nanpercentile(G[ok], np.linspace(0, 100, B + 1)[1:-1])
+        edges = np.concatenate([[-np.inf], inner, [np.inf]])
+    else:
+        edges = np.array([-np.inf, np.inf])
+    sys_cov = np.diag(np.array([PM_SYS_ERR, PM_SYS_ERR, PARALLAX_SYS_ERR])**2)
+    S_all   = GAIA_MEAN_INFLATE**2 * pm_and_para_covs + sys_cov[None]
+
+    K = n_components
+    means   = np.zeros((B, K, 3))
+    covs    = np.tile(np.eye(3), (B, K, 1, 1))
+    weights = np.full((B, K), 1e-300)
+    S_typ   = np.zeros((B, 3, 3))
+    for bi in range(B):
+        sel = ok & (G >= edges[bi]) & (G < edges[bi + 1]) if B > 1 else ok
+        X = pm_and_paras[sel]
+        S = S_all[sel]
+        S_typ[bi] = np.median(S, axis=0)
+        if kind == 'xd':
+            m, V, a = xd_fit(X, S, n_components=K)
+        else:
+            m, V, a = fit_background_gmm(X, np.ones(len(X), dtype=bool), n_components=K)
+        Kb = len(a)
+        means[bi, :Kb], covs[bi, :Kb], weights[bi, :Kb] = m, V, a
+        print(f'    background {kind.upper()} bin {bi}: G in [{edges[bi]:.2f}, {edges[bi+1]:.2f}), '
+              f'N={sel.sum():,}, K={Kb}')
+    return dict(kind=kind, convolve=(kind == 'xd'), edges=edges, means=means,
+                covs=covs, weights=weights, S_typical=S_typ)
+
+
+def bg_model_from_legacy(bg_means, bg_covs, bg_weights):
+    """Wrap an old-style (K,3)/(K,3,3)/(K,) background into the dict format."""
+    return dict(kind='gmm', convolve=False, edges=np.array([-np.inf, np.inf]),
+                means=np.asarray(bg_means)[None], covs=np.asarray(bg_covs)[None],
+                weights=np.asarray(bg_weights)[None],
+                S_typical=np.zeros((1, 3, 3)))
+
+
+def bg_per_star(bg_model, gmags):
+    """
+    Per-star background parameters, selecting each star's G bin.
+
+    Returns means (N,K,3), covs (N,K,3,3), log_weights (N,K).  Stars with NaN G
+    go to the middle bin.
+    """
+    edges = np.asarray(bg_model['edges'])
+    B = len(edges) - 1
+    G = np.asarray(gmags, dtype=float)
+    idx = np.clip(np.searchsorted(edges, G, side='right') - 1, 0, B - 1)
+    idx = np.where(np.isfinite(G), idx, B // 2)
+    means = np.asarray(bg_model['means'])[idx]
+    covs  = np.asarray(bg_model['covs'])[idx]
+    logw  = np.log(np.maximum(np.asarray(bg_model['weights'])[idx], 1e-300))
+    return means, covs, logw
+
+
+def bg_flat_for_plot(bg_model):
+    """
+    Flatten a (possibly binned) background model into one (B*K) mixture in
+    observed space for the existing diagnostic plots.  Bins are weighted
+    equally (they are quantile bins); XD components have the bin's typical
+    measurement covariance added back so the ellipses stay comparable with
+    the plotted data.
+    """
+    B, K = np.asarray(bg_model['weights']).shape
+    covs = np.asarray(bg_model['covs']).copy()
+    if bg_model['convolve']:
+        covs = covs + np.asarray(bg_model['S_typical'])[:, None]
+    w = np.asarray(bg_model['weights']) / B
+    keep = w.ravel() > 1e-100
+    return (np.asarray(bg_model['means']).reshape(B * K, 3)[keep],
+            covs.reshape(B * K, 3, 3)[keep], w.ravel()[keep])
+
+
+def bg_logpdf_numpy(bg_model, y, gmags, S_total=None):
+    """
+    log p(y | MW background) for N stars (numpy).
+
+    For a convolving (XD) model S_total (N,3,3) — the star's full measurement
+    covariance, e.g. k(G)² S_i + S_floor — is added to every component;
+    for the legacy GMM the component covariances are used as-is.
+    """
+    means, covs, logw = bg_per_star(bg_model, gmags)          # (N,K,3) (N,K,3,3) (N,K)
+    if bg_model['convolve']:
+        if S_total is None:
+            raise ValueError('convolving background model needs S_total')
+        covs = covs + S_total[:, None, :, :]
+    delta = y[:, None, :] - means
+    Cinv  = np.linalg.inv(covs)
+    _, ld = np.linalg.slogdet(covs)
+    maha  = np.einsum('nki,nkij,nkj->nk', delta, Cinv, delta)
+    return np.logaddexp.reduce(logw - 0.5 * (3 * np.log(2 * np.pi) + ld + maha), axis=1)
+
+
+# ---------------------------------------------------------------------------
+# Joint (astrometry + photometry) MW background for the joint likelihood
+# ---------------------------------------------------------------------------
+
+def fit_background_joint(pm_and_paras, pm_and_para_covs, gmags, bpmags, rpmags, mask,
+                         n_components=20, phot_floor=0.01, seed=42, weights=None):
+    """
+    Extreme-deconvolution Gaussian mixture of the MW in 6-D
+    x = (μ_α*, μ_δ, ϖ, G, BP, RP), fitted to the stars in *mask* that have full
+    photometry.  Measurement covariance: GAIA_MEAN_INFLATE² S_i + sys² for the
+    astrometric block, diag(σ_G², σ_BP², σ_RP²) + phot_floor² for photometry
+    (uncorrelated with astrometry).  Captures how the MW PM distribution depends on
+    colour and magnitude (e.g. the reflex-motion clump of distant halo giants), which
+    a factorised p(PM | G) p(CMD) background cannot.
+    Returns dict(kind='xd6', means (K,6), covs (K,6,6), weights (K,)).
+    weights (src_v8_dev --bg-train-weight first-pass): optional (N_all,) training-star weights (1 - P_dwarf of a first pass);
+    weighted EM and weighted held-out scores.  None: unchanged.
+    """
+    ok = mask & np.all(np.isfinite(pm_and_paras), axis=1) & np.isfinite(gmags[:, 0]) \
+        & np.isfinite(bpmags[:, 0]) & np.isfinite(rpmags[:, 0])
+    X = np.column_stack([pm_and_paras[ok], gmags[ok, 0], bpmags[ok, 0], rpmags[ok, 0]])
+    n = ok.sum()
+    _w = None if weights is None else np.asarray(weights, float)[ok]
+    S = np.zeros((n, 6, 6))
+    sys_cov = np.diag(np.array([PM_SYS_ERR, PM_SYS_ERR, PARALLAX_SYS_ERR])**2)
+    S[:, :3, :3] = GAIA_MEAN_INFLATE**2 * pm_and_para_covs[ok] + sys_cov
+    for j, arr in enumerate((gmags, bpmags, rpmags)):
+        S[:, 3 + j, 3 + j] = np.nan_to_num(arr[ok, 1], nan=0.02)**2 + phot_floor**2
+    if np.ndim(n_components) == 0:
+        Ks = [int(n_components)]
+    else:
+        Ks = sorted(int(k) for k in n_components)
+    if len(Ks) > 1:
+        # choose K by held-out (error-convolved) log-likelihood on a 20% split, then refit on all
+        te = np.random.default_rng(seed).uniform(size=n) < 0.2
+        scores = {}
+        for K in Ks:
+            if K * 30 > (~te).sum():          # too few stars per component
+                continue
+            if weights is None:
+                m, V, a = xd_fit(X[~te], S[~te], n_components=K, seed=seed)
+                scores[K] = float(np.mean(_xd_loglike(X[te], S[te], m, V, a)))
+            else:
+                m, V, a = xd_fit(X[~te], S[~te], n_components=K, seed=seed, w=_w[~te])
+                scores[K] = float(np.sum(_w[te] * _xd_loglike(X[te], S[te], m, V, a)) / np.sum(_w[te]))
+        best = max(scores, key=scores.get)
+        print('    joint MW background: held-out <log L> per star by K: '
+              + ', '.join(f'{k}: {v:+.3f}' for k, v in scores.items()) + f'  -> K={best}')
+        Ks = [best]
+    if weights is None:
+        m, V, a = xd_fit(X, S, n_components=Ks[0], seed=seed)
+        print(f'    joint MW background: 6-D XD on {n:,} stars, K={len(a)}')
+    else:
+        m, V, a = xd_fit(X, S, n_components=Ks[0], seed=seed, w=_w)
+        print(f'    joint MW background: 6-D XD on {n:,} stars (weighted, sum w {np.sum(_w):,.1f}: --bg-train-weight), K={len(a)}')
+    return dict(kind='xd6', means=m, covs=V, weights=a)
+
+
+def _xd_loglike(X, S, m, V, a):
+    """Per-point log Σ_k a_k N(x; m_k, V_k + S_i) for an XD mixture."""
+    from scipy.special import logsumexp
+    D = X.shape[1]
+    out = np.empty((len(X), len(a)))
+    for k in range(len(a)):
+        T = V[k][None] + S
+        d = X - m[k][None]
+        ld = np.linalg.slogdet(T)[1]
+        out[:, k] = (np.log(max(a[k], 1e-300)) - 0.5 * (D * np.log(2 * np.pi) + ld
+                     + np.einsum('ni,nij,nj->n', d, np.linalg.inv(T), d)))
+    return logsumexp(out, axis=1)
