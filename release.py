@@ -19,7 +19,7 @@ DR4_CUTS = None          # dict from --dr4-cuts
 
 # keys the DR4 cuts JSON must provide when the corresponding cut runs
 DR4_CUT_KEYS = {
-    'ruwe_max': 'field-star RUWE cut (DR3: RUWE < 1.4; DR4 RUWE redefined, N = 6)',
+    'ruwe_max': 'field-star RUWE cut (DR3: RUWE < 1.4); null = no RUWE cut (user 12-02: gof_al replaces RUWE in DR4)',
     'aen_column': 'column replacing astrometric_excess_noise_sig (e.g. astrometric_gof_al)',
     'aen_max': 'threshold on aen_column (reject value > aen_max)',
     'ipd_multi_max': 'ipd_frac_multi_peak threshold (DR3 5)',
@@ -28,7 +28,7 @@ DR4_CUT_KEYS = {
     'cstar_poly': 'DR4 C* colour trend: {"blue": [...], "mid": [...], "red": [...], "edges": [x1, x2]} (Riello+21 form, '
                   'recalibrated on DR4 quasars + stars; §4.4)',
     'cstar_sigma': 'sigma_C*(G) = a + b G^c as [a, b, c]',
-    'qso_ruwe_max': 'QSO-candidate query RUWE cut (DR3 1.4)',
+    'qso_ruwe_max': 'QSO-candidate query RUWE cut (DR3 1.4); null = no RUWE cut',
     'qso_ipd_gof_max': 'QSO-candidate query ipd_gof_harmonic_amplitude cut (DR3 0.2)',
     'qso_gof_al_max': 'QSO-candidate astrometric_gof_al cut (user 12-02: 3, Lindegren+26 §6.3; same cut in DR3 pending)',
 }

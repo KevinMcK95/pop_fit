@@ -891,8 +891,11 @@ def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False,
     if 'ruwe' in df.columns:
         n_before = len(df)
         _rmax = _rel.cut('ruwe_max') if _rel.is_dr4() else RUWE_MAX
-        df = df[df['ruwe'] < _rmax].reset_index(drop=True)
-        print(f'  RUWE < {_rmax:g}: {len(df):,} / {n_before:,} stars kept')
+        if _rmax is None:      # DR4 cuts file says "ruwe_max": null (user 12-02: no RUWE cut in DR4; gof_al replaces it)
+            print(f'  DR4: no RUWE cut (ruwe_max = null in --dr4-cuts); {n_before:,} stars')
+        else:
+            df = df[df['ruwe'] < _rmax].reset_index(drop=True)
+            print(f'  RUWE < {_rmax:g}: {len(df):,} / {n_before:,} stars kept')
     df = _drop_no_g(df)
     df = apply_parallax_zeropoint(df, what='field stars')
     df = condition_6p_on_colour(df, what='field stars')
@@ -2231,7 +2234,8 @@ def _query_qso_dr4(ra_deg, dec_deg, radius_deg, gmag_max):
     q_ruwe, q_ipd = _rel.cut('qso_ruwe_max'), _rel.cut('qso_ipd_gof_max')
     m = (d['in_qso_candidates'].fillna(False).astype(bool) & _dr4_main_mask(d, log)
          & np.isfinite(d['pmra'].astype(float)) & np.isfinite(d['pmdec'].astype(float))
-         & np.isfinite(d['parallax'].astype(float)) & (d['ruwe'].astype(float) < q_ruwe)
+         & np.isfinite(d['parallax'].astype(float))
+         & ((d['ruwe'].astype(float) < q_ruwe) if q_ruwe is not None else True)   # null = no RUWE cut (user 12-02)
          & (d['ipd_gof_harmonic_amplitude'].astype(float) < q_ipd) & (d['phot_g_mean_mag'].astype(float) < gmag_max)
          # gof_al > 3 QSOs: parallax -14 uas and 52 % galaxies (Lindegren+26 §6.3); user 12-02: cut in both releases
          & (d['astrometric_gof_al'].astype(float) < _rel.cut('qso_gof_al_max')))
@@ -2304,6 +2308,13 @@ def _apply_quality_cuts_dr4(df):
         fl = df['non_single_star'].fillna(0).to_numpy(float).astype(int)
         nss = (fl & 7) > 0
         keep &= ~nss
+        pass
+    for _c, _lab in [('blended', 'blended>0'), ('sea_env_flag', 'sea_env_flag 2|3 (extended)')]:
+        if _c in df.columns:      # logged only (DR4 papers: candidate covariates / cuts, not adopted)
+            _v = df[_c].to_numpy(float)
+            _n = int((_v > 0).sum()) if _c == 'blended' else int(np.isin(_v, [2, 3]).sum())
+            report.append(f'[not cut] {_lab} {_n:,}')
+    if EXCLUDE_NSS:
         report.append(f'non_single_star bits 1|2|4 (--exclude-nss) {nss.sum():,}; [not cut] bit 8 only {((fl & 8) > 0).sum() - ((fl & 8 > 0) & nss).sum():,}')
     cstar = corrected_bp_rp_excess_dr4(df['phot_bp_rp_excess_factor'], df['bp_rp'])
     a, b, c = _rel.cut('cstar_sigma')

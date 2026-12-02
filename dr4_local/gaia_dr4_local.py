@@ -248,7 +248,8 @@ COLS = {
         'ipd_frac_high_gof', 'matched_transits', 'blended_transits', 'duplicated_source',
         'scan_direction_strength_k1', 'scan_direction_strength_k2', 'scan_direction_strength_k3',
         'scan_direction_strength_k4', 'scan_direction_mean_k1', 'scan_direction_mean_k2', 'scan_direction_mean_k3',
-        'scan_direction_mean_k4', 'in_gaia_source', 'unreliable_astrometry', 'quality_flag', 'spurious_class'],
+        'scan_direction_mean_k4', 'in_gaia_source', 'unreliable_astrometry', 'quality_flag', 'spurious_class',
+        'blended', 'sea_env_flag', 'raw_g_mean_mag'],
     'all_source_photometry': [
         'source_id', 'phot_g_mean_mag', 'phot_bp_mean_mag', 'phot_rp_mean_mag', 'bp_rp',
         'phot_g_mean_flux', 'phot_bp_mean_flux', 'phot_rp_mean_flux',
