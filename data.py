@@ -48,6 +48,9 @@ QUALITY_BLEND_MAX = None        # BP+RP blended-transit fraction (Riello+2021 be
 # errors -> NaN; the G-only CMD / flag densities are used) and their 6p astrometry restored to the unconditioned values
 # (condition_6p_on_colour used the contaminated colour).  Set by fit.py --cstar-as-missing-colour (LAB_NOTEBOOK 2.26).
 QUALITY_CSTAR_AS_MISSING_COLOUR = False
+# fit.py --exclude-nss (user 12-02, DR4 papers item 5): drop stars with a DR4 non-single-star solution (AGIS single-star
+# errors underestimated x3 to >x5 for them).  DR4 only so far; the DR3 cache lacks non_single_star (hard error there).
+EXCLUDE_NSS = False
 _COLOUR_COLS = ('bpmag', 'bpmag_error', 'rpmag', 'rpmag_error', 'bp_rp', 'bp_rp_error',
                 'phot_bp_mean_mag', 'phot_rp_mean_mag', 'phot_bp_mean_mag_error', 'phot_rp_mean_mag_error')
 _COND_6P_COLS = ('pmra', 'pmdec', 'parallax', 'pmra_error', 'pmdec_error', 'parallax_error',
@@ -2170,18 +2173,34 @@ def _dr4_internal(df, what):
     return df
 
 
+def _dr4_main_mask(d, log):
+    """Main-AGIS, high-confidence 6p rows: astro_pipeline = 3 & astrometric_params = 95 & quality_flag = 0 (the CRF4 /
+    Lindegren+26 selection; DR4 papers 12-02).  quality_flag != 0 among 6p rows = duplicate losers (8), spurious, ...:
+    dropped (no double counting).  Counts of every dropped class go to log."""
+    pipe = d['astro_pipeline'].to_numpy(float); par = d['astrometric_params'].to_numpy(float)
+    qf = d['quality_flag'].to_numpy(float)
+    m6 = (pipe == 3) & (par == 95)
+    keep = m6 & (qf == 0)
+    log['astro_pipeline_counts'] = {str(k): int(v) for k, v in zip(*np.unique(pipe, return_counts=True))}
+    log['dropped_6p_quality_flag_nonzero'] = {str(int(k)): int(v) for k, v in zip(*np.unique(qf[m6 & (qf != 0)],
+                                                                                            return_counts=True))}
+    return keep
+
+
 def _load_gaia_dr4_local(ra_c, dec_c, radius_deg, cache_path):
     """DR4 field cone from the local mirror (dr4_local/gaia_dr4_local.cone_joined): all_source_astrometry + photometry
-    / flags / DSC / gaia_source provenance.  Keeps astrometric_params = 95 only; every dropped row is counted in
+    / flags / DSC / gaia_source provenance.  Keeps main-AGIS high-confidence 6p (_dr4_main_mask); every dropped row is counted in
     <cache>.dr4log.json (HANDOFF §4.5).  Rows in source_id order (row-order policy, user 12-01)."""
     import json as _json
     import astropy.table as _at
     G4 = _dr4_lib()
     t, log = G4.cone_joined(float(ra_c), float(dec_c), float(radius_deg))
     d = t.to_pandas()
-    ap_ = d['astrometric_params'].to_numpy(float)
-    keep = ap_ == 95
+    keep = _dr4_main_mask(d, log)
     log['kept_main_6p'] = int(keep.sum()); log['dropped_not_6p'] = int((~keep).sum())
+    if not keep.any():
+        raise RuntimeError(f'DR4 cone: no main-AGIS high-confidence 6p rows among {len(d):,} (astro_pipeline '
+                           f'{log["astro_pipeline_counts"]}, astrometric_params {log.get("astrometric_params_counts")})')
     if 'astrometry_origin' in d:
         o = d.loc[keep, 'astrometry_origin'].astype(str)
         log['kept_rows_gaia_source_origin'] = o.value_counts().to_dict()
@@ -2210,10 +2229,12 @@ def _query_qso_dr4(ra_deg, dec_deg, radius_deg, gmag_max):
     t, log = G4.cone_joined(float(ra_deg), float(dec_deg), float(radius_deg))
     d = t.to_pandas()
     q_ruwe, q_ipd = _rel.cut('qso_ruwe_max'), _rel.cut('qso_ipd_gof_max')
-    m = (d['in_qso_candidates'].fillna(False).astype(bool) & (d['astrometric_params'] == 95)
+    m = (d['in_qso_candidates'].fillna(False).astype(bool) & _dr4_main_mask(d, log)
          & np.isfinite(d['pmra'].astype(float)) & np.isfinite(d['pmdec'].astype(float))
          & np.isfinite(d['parallax'].astype(float)) & (d['ruwe'].astype(float) < q_ruwe)
-         & (d['ipd_gof_harmonic_amplitude'].astype(float) < q_ipd) & (d['phot_g_mean_mag'].astype(float) < gmag_max))
+         & (d['ipd_gof_harmonic_amplitude'].astype(float) < q_ipd) & (d['phot_g_mean_mag'].astype(float) < gmag_max)
+         # gof_al > 3 QSOs: parallax -14 uas and 52 % galaxies (Lindegren+26 §6.3); user 12-02: cut in both releases
+         & (d['astrometric_gof_al'].astype(float) < _rel.cut('qso_gof_al_max')))
     d = _dr4_internal(d[m].reset_index(drop=True), 'DR4 QSO candidates')
     cols = ['source_id', 'ra', 'dec', 'pmra', 'pmdec', 'pmra_error', 'pmdec_error', 'pmra_pmdec_corr', 'parallax',
             'parallax_error', 'parallax_pmra_corr', 'parallax_pmdec_corr', 'phot_g_mean_mag', 'phot_g_mean_flux',
@@ -2266,9 +2287,21 @@ def _apply_quality_cuts_dr4(df):
     keep = np.ones(len(df), dtype=bool)
     phot_bad = np.zeros(len(df), dtype=bool)
     report = []
+    g = df['gmag'].to_numpy(dtype=float)
+    # DR3-equivalent acceptance (Hernandez+26 Eq. 44; user 12-02): N_vpu >= 9 & sigma5d_max < 1.2 gamma4(G)
+    gam4 = np.minimum(10 ** (0.2 * np.maximum(np.maximum(6 - g, 0), g - 18)), 10)
+    acc = (df['visibility_periods_used'].to_numpy(float) >= 9) & \
+          (df['astrometric_sigma5d_max'].to_numpy(float) < 1.2 * gam4)
+    keep &= acc; report.append(f'Eq.44 acceptance (N_vpu>=9, sigma5d_max<1.2 gamma4) {(~acc).sum():,}')
+    # unreliable_astrometry: logged only, never cut (97.5 % at G* = 21; user 12-02)
+    ua = df['unreliable_astrometry'].astype(bool).to_numpy()
+    report.append(f'[not cut] unreliable_astrometry {ua.sum():,} (G<19: {(ua & (g < 19)).sum():,}, '
+                  f'G 19-20: {(ua & (g >= 19) & (g < 20)).sum():,}, G>=20: {(ua & (g >= 20)).sum():,})')
+    if EXCLUDE_NSS:
+        nss = df['non_single_star'].fillna(0).to_numpy(float) > 0
+        keep &= ~nss; report.append(f'non_single_star>0 (--exclude-nss) {nss.sum():,}')
     cstar = corrected_bp_rp_excess_dr4(df['phot_bp_rp_excess_factor'], df['bp_rp'])
     a, b, c = _rel.cut('cstar_sigma')
-    g = df['gmag'].to_numpy(dtype=float)
     bad = np.isfinite(cstar) & (np.abs(cstar) > _rel.cut('cstar_nsigma') * (a + b * g ** c))
     phot_bad |= bad; report.append(f'C* {bad.sum():,}')
     for col, thr, lab in [(_rel.cut('aen_column'), _rel.cut('aen_max'), 'AEN-replacement'),

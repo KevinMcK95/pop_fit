@@ -92,10 +92,30 @@ _RA_GC_DEG, _DEC_GC_DEG = 266.40499, -28.93617
 SECULAR_ABERRATION_KAPPA = 5.05e-3     # mas/yr
 
 
+# --release dr4 (user 12-02): the DR4 glide, Gaia Collaboration, Klioner et al. 2026e Table 2, equatorial components
+# (g_x, g_y, g_z) = (-0.13, -4.94, -3.11) uas/yr (|g| = 5.83 uas/yr toward ra 268.5, dec -32.2).  DR3 keeps the frozen
+# EDR3 value above (bit-identical regression).
+GLIDE_DR4_EQ = np.array([-0.13e-3, -4.94e-3, -3.11e-3])   # mas/yr
+
+
 def secular_aberration_pm(ra, dec, kappa=SECULAR_ABERRATION_KAPPA):
     """Apparent (pmra*, pmdec) of extragalactic sources from secular aberration, mas/yr."""
+    import release as _rel
+    if _rel.is_dr4():
+        if kappa is not SECULAR_ABERRATION_KAPPA:
+            raise ValueError('--release dr4 uses the DR4 glide vector; a custom kappa is not supported')
+        return glide_pm_vector(ra, dec, GLIDE_DR4_EQ)
     ra = np.deg2rad(np.asarray(ra, float)); dec = np.deg2rad(np.asarray(dec, float))
     a_gc, d_gc = np.deg2rad(_RA_GC_DEG), np.deg2rad(_DEC_GC_DEG)
     pmra = kappa * np.cos(d_gc) * np.sin(a_gc - ra)
     pmdec = kappa * (-np.sin(dec) * np.cos(d_gc) * np.cos(a_gc - ra) + np.cos(dec) * np.sin(d_gc))
+    return pmra, pmdec
+
+
+def glide_pm_vector(ra, dec, g):
+    """(pmra*, pmdec) of a glide vector g = (g_x, g_y, g_z) [ICRS, mas/yr]: projection on the local (east, north)
+    unit vectors.  For g = kappa * u(apex) this equals the amplitude/apex formula above."""
+    ra = np.deg2rad(np.asarray(ra, float)); dec = np.deg2rad(np.asarray(dec, float))
+    pmra = -np.sin(ra) * g[0] + np.cos(ra) * g[1]
+    pmdec = -np.sin(dec) * np.cos(ra) * g[0] - np.sin(dec) * np.sin(ra) * g[1] + np.cos(dec) * g[2]
     return pmra, pmdec

@@ -345,6 +345,8 @@ def parse_args():
                    help='Gaia data release (dr4 branch).  dr3 (default): unchanged frozen behaviour.  dr4: local mirror, '
                         'main AGIS 6p rows, tentative_parallax_bias, 6p colour conditioning off, cuts from --dr4-cuts '
                         '(release.py; HANDOFF_CCA_DR4.md §4)')
+    p.add_argument('--exclude-nss', action='store_true',
+                   help='drop stars with a DR4 non-single-star solution (all_source_flags.non_single_star > 0); dr4 only')
     p.add_argument('--dr4-cuts', default=None, metavar='JSON',
                    help='--release dr4: user-approved DR4 quality thresholds and C* trend (release.DR4_CUT_KEYS); '
                         'any cut needed and missing is a hard error')
@@ -2910,6 +2912,9 @@ def main():
     if args.ruwe_max is not None:
         _data_mod.RUWE_MAX = args.ruwe_max
     _data_mod.QUALITY_CSTAR_AS_MISSING_COLOUR = bool(args.cstar_as_missing_colour)
+    if args.exclude_nss and args.release != 'dr4':
+        raise SystemExit('--exclude-nss is implemented for --release dr4 only (the DR3 cache lacks non_single_star)')
+    _data_mod.EXCLUDE_NSS = bool(args.exclude_nss)
     if args.member_train_min is None:
         from config import MEMBER_TRAIN_MIN
         args.member_train_min = MEMBER_TRAIN_MIN

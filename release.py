@@ -30,6 +30,7 @@ DR4_CUT_KEYS = {
     'cstar_sigma': 'sigma_C*(G) = a + b G^c as [a, b, c]',
     'qso_ruwe_max': 'QSO-candidate query RUWE cut (DR3 1.4)',
     'qso_ipd_gof_max': 'QSO-candidate query ipd_gof_harmonic_amplitude cut (DR3 0.2)',
+    'qso_gof_al_max': 'QSO-candidate astrometric_gof_al cut (user 12-02: 3, Lindegren+26 §6.3; same cut in DR3 pending)',
 }
 
 
