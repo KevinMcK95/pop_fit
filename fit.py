@@ -92,6 +92,11 @@ from plots import (plot_initial_selection, plot_density_profile,
 # CLI
 # ---------------------------------------------------------------------------
 
+def _rel_tag():
+    import release
+    return release.tag()
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -336,6 +341,13 @@ def parse_args():
                    help='6p astrometry conditioned on the photometric colour (data.condition_6p_on_colour). '
                         'mean-preserving (default): removes the per-star pseudocolour coupling without moving the 6p '
                         'mean; full: also shifts the mean (depends on the colour reference); off')
+    p.add_argument('--release', choices=['dr3', 'dr4'], default='dr3',
+                   help='Gaia data release (dr4 branch).  dr3 (default): unchanged frozen behaviour.  dr4: local mirror, '
+                        'main AGIS 6p rows, tentative_parallax_bias, 6p colour conditioning off, cuts from --dr4-cuts '
+                        '(release.py; HANDOFF_CCA_DR4.md §4)')
+    p.add_argument('--dr4-cuts', default=None, metavar='JSON',
+                   help='--release dr4: user-approved DR4 quality thresholds and C* trend (release.DR4_CUT_KEYS); '
+                        'any cut needed and missing is a hard error')
     p.add_argument('--pm6p-offset', type=float, default=0.02,
                    help='Prior sigma (mas/yr) of a population PM offset for 6p members (constrained by the 5p '
                         'members); 0 disables')
@@ -2867,6 +2879,23 @@ def main():
         raise SystemExit('--perspective-vlos needs --perspective')
     if args.perspective and args.likelihood != 'joint':
         raise SystemExit('--perspective is implemented for --likelihood joint only')
+    import release as _rel
+    _rel.RELEASE = args.release
+    if args.release == 'dr4':
+        if args.dr4_cuts:
+            _rel.load_cuts(args.dr4_cuts)
+        if args.pseudocolour_conditioning != 'mean-preserving' and args.pseudocolour_conditioning != 'off':
+            raise SystemExit('--release dr4: 6p colour conditioning is OFF by decision (HANDOFF §4.3)')
+        args.pseudocolour_conditioning = 'off'
+        for _f in ('bg_decontam', 'gaia_csv', 'control_dir', 'bp3m_dir'):
+            if getattr(args, _f, None) not in (None, False, 'off', 'none'):
+                raise SystemExit(f'--release dr4: --{_f.replace("_", "-")} is not ported to DR4 yet')
+        if args.qso_sys != 'off' or args.gp_systematics:
+            raise SystemExit('--release dr4: pass 0 runs without any systematics model (--qso-sys off, no GP)')
+        print('  --release dr4: local DR4 mirror, main AGIS 6p, tentative_parallax_bias, 6p colour conditioning OFF, '
+              f'cuts from {args.dr4_cuts}')
+    elif args.dr4_cuts:
+        raise SystemExit('--dr4-cuts needs --release dr4')
     import data as _data_mod
     _data_mod.APPLY_PARALLAX_ZP = not args.no_parallax_zp
     _data_mod.BRIGHT_FRAME = None if args.bright_frame_correction == 'none' else args.bright_frame_correction
@@ -2887,6 +2916,8 @@ def main():
     if args.member_train_faint_min is None:
         from config import MEMBER_TRAIN_FAINT_MIN
         args.member_train_faint_min = MEMBER_TRAIN_FAINT_MIN
+    if args.release == 'dr4':
+        print(f'  Field-star quality (DR4): thresholds from {args.dr4_cuts} = {_rel.DR4_CUTS}')
     print(f'  Field-star quality: RUWE < {_data_mod.RUWE_MAX:g}, AEN_sig <= {_data_mod.QUALITY_AEN_SIG_MAX:g}, '
           f'ipd_gof <= {_data_mod.QUALITY_IPD_GOF_MAX}, vis_periods >= {_data_mod.QUALITY_VIS_MIN}, '
           f'blend <= {_data_mod.QUALITY_BLEND_MAX}'
@@ -3100,7 +3131,7 @@ def main():
         ra_c, dec_c = float(priors['radec_center'][0]), float(priors['radec_center'][1])
         _gtag = '' if abs(args.qso_gmax - 20.5) < 1e-6 else f'_G{args.qso_gmax:.1f}'
         qso_cache   = os.path.join(result_path,
-                                    f'gaia_dr3_qso_{args.qso_radius:.1f}deg{_gtag}.csv.gz')
+                                    f'{_rel_tag()}_qso_{args.qso_radius:.1f}deg{_gtag}.csv.gz')
         qso_df_gaia = query_gaia_qso_candidates(
             ra_c, dec_c, args.qso_radius, qso_cache, redownload=args.redownload,
             gmag_max=args.qso_gmax, tap_server=args.gaia_tap,

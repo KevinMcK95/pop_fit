@@ -7,6 +7,7 @@ import warnings
 import numpy as np
 import pandas as pd
 
+import release as _rel
 from config import (
     LVD_CATALOG_PATH, GAIA_DATA_PATH, MILLIQUAS_PATH,
     LVD_TRANSLATION, GMAG_LIMITS, FIELD_SPATIAL_CUTOFFS, PROP_DICT,
@@ -482,6 +483,11 @@ def query_gaia_qso_candidates(ra_deg, dec_deg, radius_deg, cache_path, redownloa
     Results are cached at cache_path (gzipped CSV).
     """
     need_download = redownload or not os.path.exists(cache_path)
+    if need_download and _rel.is_dr4():
+        df = _query_qso_dr4(ra_deg, dec_deg, radius_deg, gmag_max)
+        df.to_csv(cache_path, index=False, compression='gzip')
+        print(f'  DR4 local: {len(df):,} QSO candidates → {os.path.basename(cache_path)}')
+        return apply_parallax_zeropoint(df, gcol='phot_g_mean_mag', what='QSO candidates')
 
     if not need_download:
         print(f'  Loading cached QSO candidates: {os.path.basename(cache_path)}')
@@ -552,6 +558,8 @@ def crf3_flags(source_ids, ra_deg=None, dec_deg=None, radius_deg=None, path=None
     Reads the all-sky id list (config.CRF3_IDS_PATH) or, if missing, queries the cone.
     """
     from config import CRF3_IDS_PATH
+    if _rel.is_dr4():
+        return _crf4_flags_dr4(source_ids)
     path = path or CRF3_IDS_PATH
     sid = np.asarray(source_ids, dtype=np.int64)
     if path and os.path.exists(path):
@@ -843,7 +851,7 @@ def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False,
     if search_radius_deg is None:
         search_radius_deg = _auto_search_radius_deg(field, lvd_df)
     radius_arcmin = search_radius_deg * 60.0
-    cache_name    = f'gaia_dr3_{radius_arcmin:.0f}arcmin.csv.gz'
+    cache_name    = f'{_rel.tag()}_{radius_arcmin:.0f}arcmin.csv.gz'          # dr3: the frozen name
     cache_path    = os.path.join(gaia_dir, cache_name)
 
     need_download = redownload or not os.path.exists(cache_path)
@@ -851,11 +859,15 @@ def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False,
     if not need_download:
         print(f'  Loading cached Gaia data: {cache_name}')
         df = sanitize_bool_cols(pd.read_csv(cache_path))
-        missing = _GAIA_EXPECTED_COLS - set(df.columns)
+        missing = (_GAIA_EXPECTED_COLS_DR4 if _rel.is_dr4() else _GAIA_EXPECTED_COLS) - set(df.columns)
         if missing:
             print(f'  Cache missing columns: {sorted(missing)} — re-downloading...')
             need_download = True
 
+    if need_download and _rel.is_dr4():
+        ra_c, dec_c = _get_field_center(field, lvd_df)
+        df = _load_gaia_dr4_local(ra_c, dec_c, search_radius_deg, cache_path)
+        need_download = False
     if need_download:
         try:
             ra_c, dec_c = _get_field_center(field, lvd_df)
@@ -875,8 +887,9 @@ def load_gaia_data(field, lvd_df=None, search_radius_deg=None, redownload=False,
 
     if 'ruwe' in df.columns:
         n_before = len(df)
-        df = df[df['ruwe'] < RUWE_MAX].reset_index(drop=True)
-        print(f'  RUWE < {RUWE_MAX:g}: {len(df):,} / {n_before:,} stars kept')
+        _rmax = _rel.cut('ruwe_max') if _rel.is_dr4() else RUWE_MAX
+        df = df[df['ruwe'] < _rmax].reset_index(drop=True)
+        print(f'  RUWE < {_rmax:g}: {len(df):,} / {n_before:,} stars kept')
     df = _drop_no_g(df)
     df = apply_parallax_zeropoint(df, what='field stars')
     df = condition_6p_on_colour(df, what='field stars')
@@ -969,6 +982,10 @@ def condition_6p_on_colour(df, what='sources'):
     """
     need = ['pseudocolour', 'pseudocolour_error', 'parallax_pseudocolour_corr', 'pmra_pseudocolour_corr',
             'pmdec_pseudocolour_corr', 'astrometric_params_solved', 'bp_rp']
+    if _rel.is_dr4():
+        print(f'  6p colour conditioning OFF for --release dr4 ({what}): the DR4 6p solutions already carry the colour '
+              f'prior (HANDOFF §4.3)')
+        return df
     if not CONDITION_6P:
         return df
     missing = [c for c in need if c not in df.columns]
@@ -1098,6 +1115,8 @@ def apply_parallax_zeropoint(df, gcol='gmag', what='sources'):
     """
     if not APPLY_PARALLAX_ZP or 'parallax_raw' in df.columns:
         return df
+    if _rel.is_dr4():
+        return _apply_parallax_bias_dr4(df, what)
     if any(c not in df.columns for c in _ZP_COLS):
         print(f'  WARNING: parallax zero point not applied to {what} (columns '
               f'{[c for c in _ZP_COLS if c not in df.columns]} missing; use --redownload)')
@@ -1172,6 +1191,8 @@ def apply_quality_cuts(df):
     if its column is absent; NaN values pass (e.g. no BP/RP photometry, since
     such stars carry no CMD information anyway).
     """
+    if _rel.is_dr4():
+        return _apply_quality_cuts_dr4(df)
     missing = [c for c in _GAIA_QUALITY_COLS if c not in df.columns]
     if missing:
         print(f'  WARNING: quality columns {missing} not in the Gaia cache; '
@@ -2112,3 +2133,178 @@ def _xd_loglike(X, S, m, V, a):
         out[:, k] = (np.log(max(a[k], 1e-300)) - 0.5 * (D * np.log(2 * np.pi) + ld
                      + np.einsum('ni,nij,nj->n', d, np.linalg.inv(T), d)))
     return logsumexp(out, axis=1)
+
+
+# =====================================================================================================================
+# --release dr4 (dr4 branch; HANDOFF_CCA_DR4.md §4).  Nothing below runs under the default --release dr3.
+# =====================================================================================================================
+_GAIA_EXPECTED_COLS_DR4 = (_GAIA_REQUIRED_COLS
+                           | {'phot_bp_rp_excess_factor', 'ipd_frac_multi_peak', 'classprob_dsc_combmod_galaxy',
+                              'astrometric_gof_al', 'astrometric_excess_noise', 'tentative_parallax_bias',
+                              'nu_eff_used_in_astrometry', 'pseudocolour', 'ecl_lat', 'astrometric_params_solved',
+                              'pseudocolour_error', 'parallax_pseudocolour_corr', 'pmra_pseudocolour_corr',
+                              'pmdec_pseudocolour_corr'} | set(_GAIA_STRICT_COLS))
+
+
+def _dr4_lib():
+    import sys as _sys
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dr4_local')
+    if d not in _sys.path:
+        _sys.path.insert(0, d)
+    import gaia_dr4_local
+    return gaia_dr4_local
+
+
+def _dr4_internal(df, what):
+    """DR4 rows -> the internal (DR3-named) layout the pipeline reads.  Explicit, no silent stand-ins:
+    astrometric_params -> astrometric_params_solved (main AGIS rows are all 95); C = (I_BP + I_RP) / I_G from the
+    fluxes (DR4 publishes no excess factor; the DR3 catalogue value is reproduced to 6e-8 by this formula, §4.4);
+    astrometric_excess_noise_sig does not exist in DR4 and is NOT created (the DR4 cut uses the --dr4-cuts column)."""
+    df = df.rename(columns={'astrometric_params': 'astrometric_params_solved'})
+    with np.errstate(invalid='ignore', divide='ignore'):
+        df['phot_bp_rp_excess_factor'] = ((df['phot_bp_mean_flux'].astype(float) + df['phot_rp_mean_flux'].astype(float))
+                                          / df['phot_g_mean_flux'].astype(float))
+    bad = ~np.isfinite(df['tentative_parallax_bias'].to_numpy(float))
+    if bad.any():
+        raise RuntimeError(f'{what}: {int(bad.sum())} main-AGIS 6p rows without tentative_parallax_bias (hard error)')
+    return df
+
+
+def _load_gaia_dr4_local(ra_c, dec_c, radius_deg, cache_path):
+    """DR4 field cone from the local mirror (dr4_local/gaia_dr4_local.cone_joined): all_source_astrometry + photometry
+    / flags / DSC / gaia_source provenance.  Keeps astrometric_params = 95 only; every dropped row is counted in
+    <cache>.dr4log.json (HANDOFF §4.5).  Rows in source_id order (row-order policy, user 12-01)."""
+    import json as _json
+    import astropy.table as _at
+    G4 = _dr4_lib()
+    t, log = G4.cone_joined(float(ra_c), float(dec_c), float(radius_deg))
+    d = t.to_pandas()
+    ap_ = d['astrometric_params'].to_numpy(float)
+    keep = ap_ == 95
+    log['kept_main_6p'] = int(keep.sum()); log['dropped_not_6p'] = int((~keep).sum())
+    if 'astrometry_origin' in d:
+        o = d.loc[keep, 'astrometry_origin'].astype(str)
+        log['kept_rows_gaia_source_origin'] = o.value_counts().to_dict()
+    d = d[keep].reset_index(drop=True)
+    d = _dr4_internal(d, 'DR4 field cone')
+    df = _standardise_gaia_df(_at.Table.from_pandas(d))
+    missing = _GAIA_EXPECTED_COLS_DR4 - set(df.columns)
+    if missing:
+        raise RuntimeError(f'DR4 cone lacks expected columns {sorted(missing)}')
+    df.to_csv(cache_path, index=False, compression='gzip')
+    with open(cache_path + '.dr4log.json', 'w') as fh:
+        _json.dump({k: v for k, v in log.items()}, fh, indent=1, default=str)
+    with open(cache_path + '.source', 'w') as fh:
+        fh.write(f'local DR4 mirror {G4.root()}\n')
+    print(f'  DR4 local: {len(df):,} main-AGIS 6p sources -> {cache_path}; dropped {log["dropped_not_6p"]:,} '
+          f'(astrometric_params {log["astrometric_params_counts"]}); gaia_source origin of kept rows '
+          f'{log.get("kept_rows_gaia_source_origin")}')
+    return df
+
+
+def _query_qso_dr4(ra_deg, dec_deg, radius_deg, gmag_max):
+    """DR4 analogue of query_gaia_qso_candidates: in_qso_candidates (all_source_flags), main AGIS 6p, finite
+    astrometry, RUWE / ipd_gof cuts from --dr4-cuts, G < gmag_max.  Same output columns as the DR3 cache."""
+    import math
+    G4 = _dr4_lib()
+    t, log = G4.cone_joined(float(ra_deg), float(dec_deg), float(radius_deg))
+    d = t.to_pandas()
+    q_ruwe, q_ipd = _rel.cut('qso_ruwe_max'), _rel.cut('qso_ipd_gof_max')
+    m = (d['in_qso_candidates'].fillna(False).astype(bool) & (d['astrometric_params'] == 95)
+         & np.isfinite(d['pmra'].astype(float)) & np.isfinite(d['pmdec'].astype(float))
+         & np.isfinite(d['parallax'].astype(float)) & (d['ruwe'].astype(float) < q_ruwe)
+         & (d['ipd_gof_harmonic_amplitude'].astype(float) < q_ipd) & (d['phot_g_mean_mag'].astype(float) < gmag_max))
+    d = _dr4_internal(d[m].reset_index(drop=True), 'DR4 QSO candidates')
+    cols = ['source_id', 'ra', 'dec', 'pmra', 'pmdec', 'pmra_error', 'pmdec_error', 'pmra_pmdec_corr', 'parallax',
+            'parallax_error', 'parallax_pmra_corr', 'parallax_pmdec_corr', 'phot_g_mean_mag', 'phot_g_mean_flux',
+            'phot_g_mean_flux_error', 'phot_bp_mean_mag', 'phot_bp_mean_flux', 'phot_bp_mean_flux_error',
+            'phot_rp_mean_mag', 'phot_rp_mean_flux', 'phot_rp_mean_flux_error', 'ruwe', 'nu_eff_used_in_astrometry',
+            'pseudocolour', 'ecl_lat', 'astrometric_params_solved', 'tentative_parallax_bias']
+    df = d[cols].copy()
+    _c = 2.5 / math.log(10)
+    for flux_col, ferr_col, err_col in [('phot_g_mean_flux', 'phot_g_mean_flux_error', 'phot_g_mean_mag_error'),
+                                        ('phot_bp_mean_flux', 'phot_bp_mean_flux_error', 'phot_bp_mean_mag_error'),
+                                        ('phot_rp_mean_flux', 'phot_rp_mean_flux_error', 'phot_rp_mean_mag_error')]:
+        flux = df[flux_col].to_numpy(dtype=float); ferr = df[ferr_col].to_numpy(dtype=float)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            df[err_col] = np.where(flux > 0, _c * ferr / flux, np.nan)
+    return df.drop(columns=[c for c in df.columns if 'flux' in c])
+
+
+def _apply_parallax_bias_dr4(df, what):
+    """--release dr4: parallax - tentative_parallax_bias ("to be subtracted from parallax to get the corrected
+    parallax", DR4 data model §1.1).  Raw kept as parallax_raw; a missing value is a hard error (no fill)."""
+    if 'tentative_parallax_bias' not in df.columns:
+        raise RuntimeError(f'{what}: tentative_parallax_bias missing (DR4 cache built by another code version?)')
+    b = df['tentative_parallax_bias'].to_numpy(float)
+    if not np.all(np.isfinite(b)):
+        raise RuntimeError(f'{what}: {int((~np.isfinite(b)).sum())} rows without tentative_parallax_bias')
+    df = df.copy()
+    df['parallax_raw'] = df['parallax'].to_numpy(float)
+    df['parallax'] = df['parallax_raw'] - b
+    df['parallax_zp'] = b
+    print(f'  DR4 tentative_parallax_bias subtracted from {what}: median {1e3 * np.median(b):+.1f} µas '
+          f'(range {1e3 * b.min():+.1f} .. {1e3 * b.max():+.1f})')
+    return df
+
+
+def corrected_bp_rp_excess_dr4(excess, bp_rp):
+    """C* with the DR4 colour trend from --dr4-cuts 'cstar_poly' (Riello+21 piecewise form, recalibrated on DR4)."""
+    p = _rel.cut('cstar_poly')
+    x = np.asarray(bp_rp, dtype=float)
+    e1, e2 = p['edges']
+    poly = lambda co, v: sum(c * v ** i for i, c in enumerate(co))
+    c = np.full_like(x, np.nan)
+    lo, mid, hi = x < e1, (x >= e1) & (x < e2), x >= e2
+    c[lo], c[mid], c[hi] = poly(p['blue'], x[lo]), poly(p['mid'], x[mid]), poly(p['red'], x[hi])
+    return np.asarray(excess, dtype=float) - c
+
+
+def _apply_quality_cuts_dr4(df):
+    """DR4 version of apply_quality_cuts: same cut families and the same colour-masking logic, thresholds and the C*
+    trend from --dr4-cuts (HANDOFF §4.4).  6p conditioning is off in DR4, so masked rows keep their astrometry."""
+    keep = np.ones(len(df), dtype=bool)
+    phot_bad = np.zeros(len(df), dtype=bool)
+    report = []
+    cstar = corrected_bp_rp_excess_dr4(df['phot_bp_rp_excess_factor'], df['bp_rp'])
+    a, b, c = _rel.cut('cstar_sigma')
+    g = df['gmag'].to_numpy(dtype=float)
+    bad = np.isfinite(cstar) & (np.abs(cstar) > _rel.cut('cstar_nsigma') * (a + b * g ** c))
+    phot_bad |= bad; report.append(f'C* {bad.sum():,}')
+    for col, thr, lab in [(_rel.cut('aen_column'), _rel.cut('aen_max'), 'AEN-replacement'),
+                          ('ipd_frac_multi_peak', _rel.cut('ipd_multi_max'), 'ipd_multi'),
+                          ('classprob_dsc_combmod_galaxy', _rel.cut('galaxy_prob_max'), 'P_gal')]:
+        if col not in df.columns:
+            raise RuntimeError(f'DR4 quality cut column {col} not in the cache')
+        v = df[col].to_numpy(dtype=float)
+        bad = np.isfinite(v) & (v > thr)
+        keep &= ~bad; report.append(f'{lab}({col} > {thr}) {bad.sum():,}')
+    if _strict_on():
+        raise SystemExit('--strict-quality is not defined for --release dr4 yet')
+    df = df.copy()
+    df['colour_masked'] = False
+    rescue = keep & phot_bad
+    if QUALITY_CSTAR_AS_MISSING_COLOUR and rescue.any():
+        for col in _COLOUR_COLS:
+            if col in df.columns:
+                df[col] = df[col].astype('float64'); df.loc[rescue, col] = np.nan
+        df.loc[rescue, 'colour_masked'] = True
+        report.append(f'kept with colour masked {rescue.sum():,}')
+    else:
+        keep &= ~phot_bad
+    print(f'  DR4 quality cuts removed {(~keep).sum():,} / {len(df):,} ({", ".join(report)})')
+    return df[keep].reset_index(drop=True)
+
+
+def _crf4_flags_dr4(source_ids):
+    """High-purity QSO flag for DR4: gaia_crf4.in_crf4 (audit §D.6), from the all-sky id list built on day 0."""
+    from config import popfit_data_path
+    path = popfit_data_path('gaiadr4_crf4_in_crf4_source_ids.npy', must_exist=False)
+    if not os.path.exists(path):
+        raise RuntimeError(f'--release dr4: {path} missing; build it from gaia_crf4 (in_crf4 = true) on day 0 '
+                           f'(dr4_tools/build_crf4_ids.py)')
+    ids = np.load(path)
+    sid = np.asarray(source_ids, dtype=np.int64)
+    out = np.isin(sid, ids)
+    print(f'  Gaia-CRF4 (in_crf4) cross-match: {out.sum():,} / {len(sid):,} sources  [{len(ids):,} all-sky ids]')
+    return out
