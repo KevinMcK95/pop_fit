@@ -8,11 +8,14 @@ pipeline.  Run with the `pymc_new` conda environment.
 conda install -n pymc_new -c conda-forge arviz=0.23.4
 ```
 
-**Recommended on multi-core CPU servers: `--sampler nutpie`.**  The default `numpyro` backend uses JAX pmap with one thread per chain (~4 cores for 4 chains), giving poor utilisation on many-core machines.  `nutpie` uses Rust/Rayon and achieved ~15× speedup (from ~7 hours to ~30 minutes) on a 152-core Xeon.  Install with:
-```bash
-conda install -n pymc_new -c conda-forge nutpie
-```
-Then add to `~/.bashrc`:
+**Sampler speed (2026-09-30).**  Each NUTS chain evaluates the log-density and gradient on one thread, so wall time is set by single-core cost; more cores only run more chains.  The GMM likelihood is written with a closed-form 3×3 Gaussian (`models._mvn3_logp`).  `pm.MvNormal` with per-star covariances compiled to a per-star Cholesky loop under numba: 22 ms per term for 8k stars, vs 0.14 ms under JAX.  On Boötes I (7.7k stars + 2.2k QSOs, 3-class) one logp+gradient now costs:
+
+| background | numba | JAX |
+|---|---|---|
+| gmm | 4.3 ms | 0.14 ms |
+| xd, 3 bins | 8.7 ms | 0.22 ms |
+
+`--sampler nutpie` therefore compiles with `--nutpie-backend jax` by default; `--sampler numpyro` always uses JAX.  Neither sampler receives `pm.sample(initvals=...)`: both start from each variable's `initval=` with PyMC's default ±1 unconstrained jitter.
 ```bash
 export OMP_NUM_THREADS=8   # MKL/BLAS threading for NumPy ops outside JAX
 export MKL_NUM_THREADS=8
@@ -28,8 +31,8 @@ conda run -n pymc_new python fit.py NGC_55
 # Stop after a specific step (useful for debugging)
 conda run -n pymc_new python fit.py NGC_55 --stop-after 6
 
-# Use the 2-D KDE photometric prior instead of the binned-profile approach
-conda run -n pymc_new python fit.py NGC_55 --use-kde-prior
+# Use the binned-profile photometric prior instead of the default 3-D KDE
+conda run -n pymc_new python fit.py NGC_55 --binned-prior
 
 # Minimal MCMC steps for a fast smoke-test of the whole pipeline
 conda run -n pymc_new python fit.py NGC_55 \
@@ -94,19 +97,35 @@ Use `--stop-after N` to halt after step N (1–9).
 | `--draws` | 2000 | GMM posterior draws |
 | `--tune` | 2000 | GMM tuning steps |
 | `--chains` | 4 | MCMC chains |
-| `--sampler` | `numpyro` | NUTS backend: `numpyro` (JAX, default) or `nutpie` (Rust/PyTensor). `nutpie` is strongly recommended on multi-core CPU servers. |
+| `--sampler` | `numpyro` | NUTS backend: `numpyro` (JAX) or `nutpie` (Rust sampler; model compiled with `--nutpie-backend`) |
+| `--nutpie-backend` | jax | Compile backend for nutpie: `jax` (default, ~30× faster logp+grad here) or `numba` |
 | `--sampler-threads` | `min(8, cpu_count)` | Threads per chain for `nutpie`. With `--chains 4` and 8 threads this uses 32 cores. No effect with `numpyro`. |
 | `--spatial-draws` | 1000 | Spatial model draws |
 | `--spatial-tune` | 100 | Spatial model tuning steps |
 | `--stop-after` | 9 | Stop after step N |
 | `--from-trace` | off | Skip step 7 (GMM MCMC) and load the saved `{field}_trace.nc` instead. Steps 1–6 still re-run. Restores `pm_labels` and `spatial_profile` from `run_metadata.json`. Backward compatible: traces saved before `keep_inds` was added to `constant_data` are handled via cKDTree nearest-neighbour reconstruction. |
 | `--binned-prior` | off | Use binned colour profiles instead of 3-D KDE in (G, BP, RP) space (KDE is default) |
-| `--spatial-profile` | plummer | `plummer` or `sersic` (Sérsic n=1) |
+| `--spatial-profile` | sersic | `sersic` (Sérsic n=1) or `plummer` |
 | `--seed` | 42 | Random seed |
 | `--n-member-samples` | 1000 | Posterior draws for step-9 membership |
 | `--membership-threshold` | 0.95 | P(dwarf) cut for "member" label |
 | `--n-stars-max` | 100000 | Stars cap passed to GMM |
-| `--bg-components` | 5 | sklearn GMM components for MW background pre-fit |
+| `--bg-components` | 5 | Mixture components for the MW background pre-fit (per G bin) |
+| `--likelihood` | conditional | `conditional`: original GMM (per-star likelihood divided by its CMD marginal, fitted inside 7 r_h). `joint`: extended likelihood over the whole Gaia cone — see **Joint likelihood** |
+| `--fix-spatial` | free | Density profile in the GMM: `free` (fitted jointly with the astrometry), `prior` (fixed at the LVD values; spatial MCMC skipped), `spatial-fit` (fixed at the step-5 spatial-model medians) |
+| `--cmd-off` | off | Null test: flat photometric prior |
+| `--inject-null` | 0 | Null test: move N background-region stars into the dwarf; reports their final P (injection_null_test.csv) |
+| `--gaia-csv` | None | Use a prepared catalogue (Gaia-cache layout) instead of downloading, e.g. a synthetic field |
+| `--priors-json` | None | Field parameters in LVD column names for a field not in the LVD |
+| `--gaia-tap` | heidelberg | Gaia TAP mirror (`heidelberg` or `esa`); Heidelberg jobs use MAXREC=1e7 and refuse results at a known row limit |
+| `--bg-model` | gmm | `gmm`: sklearn GMM of the observed PM+parallax distribution, fixed covariances (original). `xd`: extreme-deconvolution mixture of the intrinsic distribution; each star's background covariance is V_k + k(G)²S_i + S_floor (see **MW background model**) |
+| `--bg-mag-bins` | 1 | Fit the background separately in B G-quantile bins |
+| `--cmd-member` | selected | Member CMD density: `selected` (KDE of the PM+spatially selected stars), `bgsub` (minus the area-scaled KDE of outer stars with the same PM cut), `crossfit` (weights = CMD-free spatial+kinematic responsibilities, scored out-of-fold). See **Photometric prior** |
+| `--cmd-background` | all | Background CMD training set: `all` outer stars, or `pm-matched` (outer stars passing the member PM cut). `bgsub` forces `pm-matched` |
+| `--cmd-folds` | 5 | Folds for `--cmd-member crossfit` |
+| `--kin-veto-sigma` | 5 | Stars at inflated PM+parallax Mahalanobis distance ≥ this get zero prior dwarf weight |
+| `--no-quality-cuts` | off | Skip the C* / astrometric-excess-noise / ipd_frac_multi_peak / DSC-galaxy cuts |
+| `--qso-gmax` | 21.0 | Faint limit of the QSO training query (was fixed at 20.5; cache name gains `_G21.0`) |
 | `--n-init-density-fit` | 1 | Iterations of initial spatial density-profile fit; N>1 re-centers priors and refits background GMM between iterations |
 | `--search-radius` | auto | Gaia cone-search radius in degrees (default: 8×rhalf, clamped 0.5–2.0 deg) |
 | `--redownload` | off | Force re-download of Gaia data ignoring cache |
@@ -138,29 +157,161 @@ Use `--stop-after N` to halt after step N (1–9).
 
 | Profile | CLI flag | Formula | Scale parameter |
 |---------|----------|---------|----------------|
-| Plummer (default) | `--spatial-profile plummer` | Σ ∝ (1 + r²/a²)⁻² | a = Plummer scale radius |
-| Sérsic n=1 | `--spatial-profile sersic` | Σ ∝ exp(−r/a) | a = exponential scale length h (half-light r_e = 1.678 × h) |
+| Plummer | `--spatial-profile plummer` | Σ ∝ (1 + r²/a²)⁻² | a = Plummer scale radius |
+| Sérsic n=1 (default) | `--spatial-profile sersic` | Σ ∝ exp(−r/a) | a = exponential scale length h (half-light r_e = 1.678 × h) |
 
 Both have the same number of free parameters.  Sérsic falls off more slowly at large radii.
 
 **Note on Sérsic parameterization:** `a_plummer` is the scale length h (e-folding radius), not the half-light radius (r_e = 1.678 × h).  Both `build_spatial_model` and `build_gmm_model` correctly centre the `a_plummer` prior at `rhalf_mean / 1.678` when `--spatial-profile sersic` is used.  The formula in `membership.py` exactly mirrors `models.py`.
 
-## Photometric prior: two approaches
+## Photometric prior
 
-### Profile-based (default)
-`compute_photometric_prior()` bins stars by G magnitude and fits median
-G-RP and G-BP colour profiles with sigma-clipping.  Red, all, and blue branch
-profiles are compared to each query star's colour via a Gaussian likelihood.
-
-### 3-D KDE in (G, BP, RP) space (`--use-kde-prior`)
+### 3-D KDE in (G, BP, RP) space (default)
 `compute_photometric_prior_kde()` places a 3-D Gaussian kernel in (G, BP, RP)
 space for each training star, with per-dimension bandwidth
 `sqrt(σ_train² + σ_query² + min_bw²)`.  Using absolute magnitudes rather than
 colours avoids double-counting G and spurious correlations between photometric
-systems.  No magnitude binning; naturally error-aware.  Slower for large
-training sets (batched at 500 query stars; training capped at 3000 stars by
-default).  `compute_qso_photometric_prior` uses the same 3-D KDE with fixed
-0.02 mag training errors (dominated by the min_bw floor).
+systems.  Training sets are capped at 3000 stars.  The prior is
+P = p_m / (p_m + p_b), clipped to [0.01, 0.99]; stars with no kernel support in
+either density get 0.5 (previously NaN, which silently dropped them).
+
+**Leave-one-out (always on):** a training star's own kernel is removed from its
+own score.  On Boötes I the self-kernel was a median 20% of a training star's
+member density, which made selection self-confirming.
+
+**Member density (`--cmd-member`):**
+- `selected` — KDE of the member-region stars that pass the PM cut (original).
+- `bgsub` — statistical background subtraction:
+  [Σ_member K − (A_member/A_bg) Σ_bg K]₊, normalised by its integral (estimated at
+  the selected stars as Σ_j clip(1 − s·D_b/D_m, 0, 1), not by N_sel − N_cont, which
+  amplifies noise when the net count is small).  The background uses the same PM cut.
+- `crossfit` — both densities are built from all quality stars (optionally
+  PM-cut), weighted by CMD-free responsibilities r_j (member) and 1 − r_j
+  (background).  `cmd_free_responsibilities()` fits a fixed-shape two-component
+  mixture (dwarf spatial profile × dwarf PM Gaussian vs. uniform × MW background
+  model), fitting only the fraction f by EM.  Stars are split into folds and a star
+  in fold f is scored only from the other folds.
+
+**Background density (`--cmd-background`):** `all` trains on every outer star; `pm-matched`
+applies the member PM cut to it too.  The member set is PM-selected, so the MW
+stars it has to reject are the PM-plausible, mostly faint and distant ones.
+Their CMD differs from the full outer sample's, which is dominated by bright,
+red, nearby disk stars.  On Boötes I, PM-plausible stars at r_ell ≥ 7 got a
+median prior of 0.76 with `all`, vs 0.32 with `pm-matched`.
+
+### Binned profiles (`--binned-prior`)
+`compute_photometric_prior()` bins stars by G magnitude and fits median
+G-RP and G-BP colour profiles with sigma-clipping.  Red, all, and blue branch
+profiles are compared to each query star's colour via a Gaussian likelihood.
+Ignores `--cmd-member` / `--cmd-background`.
+
+## Joint likelihood (`--likelihood joint`, joint.py)
+
+Every source in the Gaia cone (member region and annulus) contributes
+λ(x) = Σ_c N_c S_c(pos) K_c(PM, ϖ) C_c(G, BP, RP) F_c(flag), c ∈ {dwarf, MW, QSO}, and
+log L = Σ_i log λ(x_i) − Σ_c N_c (extended likelihood).
+
+- **N_c** are expected counts in the fitted sample (Gaia 5p/6p after the quality cuts,
+  inside the cone); `pi_c = N_c / ΣN` is the fraction of the sample in each class.  Priors:
+  ln N_qso ~ N(ln[QSO surface density × cone area], 0.7), ln N_dwarf ~ N(ln[annulus-subtracted
+  excess], 1.0), ln N_mw weak (the annulus measures it).
+- **S_c** are normalised over the cone.  The dwarf profile's mass outside the cone is removed
+  numerically on a polar grid (`dwarf_frac_in_cone`), so a larger radius must predict members
+  in the annulus; with the annulus in the likelihood the profile can be left free.
+- **K_c**: the dwarf, MW (XD, convolved) and QSO (zero PM) components share k(G), k₁ and the floor.
+- **C_c** are normalised CMD densities: dwarf = `bgsub` KDE, MW = KDE of *all* annulus stars
+  (the unconditional MW CMD), QSO = QSO KDE; G-only versions for sources without BP/RP.
+- **F_c** = P(flag | class), flag ∈ {neither, Gaia-only `qso_candidates`, high-purity}.
+  `--flag-model cmd` (default): high-purity = MILLIQUAS ∪ Gaia-CRF3 (`gaiadr3.agn_cross_id`;
+  all-sky id list at `config.CRF3_IDS_PATH`, cone TAP query if missing).  Dwarf and MW flag
+  probabilities are functions of CMD position (`joint.flag_conditional_logp`): kernel counts of
+  flagged / unflagged training stars, background-subtracted for the dwarf, annulus stars for the
+  MW (Gaia-only candidates consistent with zero motion dropped), with 2 pseudo-counts toward the
+  class's global rate.  QSO flag rates are a free Dirichlet.  Why: in_qso_candidates flags 30–60%
+  of Sculptor members at its HB magnitude but ≤1% of field stars; a single dwarf rate is wrong.
+  `--flag-model rate` = the earlier constant rates (dwarf Gaia-only Beta(1,3), MW fixed).
+- **6-D MW background** (`--bg-joint-cmd`, default on): one XD mixture in (µα*, µδ, ϖ, G, BP, RP)
+  replaces p(PM | G) × p(CMD), so the MW can represent faint blue halo stars sharing a reflex PM.
+  Without it Boötes I's dwarf absorbed ~290 such stars (a 25′, N_dwarf 480); with it a 16.9′,
+  N_dwarf 307, μ = (−0.388, −1.059).  K is chosen by held-out log-likelihood on a 20% annulus split
+  (Boötes I 15; ~1000-star annuli prefer ~10; K = 40 overfits); per star only the top components
+  are kept so that no star drops > 1% of its photometric weight (`mw_joint_per_star`, Boötes 11 of
+  15).  Cost ≈ 2× the factorised background (Boötes I 19 min of sampling on 32 cores).  Keep the
+  per-component Python loop in `_mw_joint_logp`: broadcasting over components is 4× slower in JAX.
+  A mixture density network (pop_fit_review/mdn) matches or beats XD with 2–4 components/star.
+- Membership (`joint_membership`) evaluates the model's own compiled per-class terms at posterior
+  draws, so it cannot drift from the sampled likelihood.  `P_prior_dwarf` in membership.csv and
+  the prior plots is P(dwarf | position, CMD, flag) — the field-weighted prior before kinematics.
+- Not yet supported: `--from-trace`, `--bp3m-dir`, `bad_rhalf` fields.
+
+Boötes I (4 chains × 1000+1000): the conditional model with a free profile converges to a broad
+"second MW" dwarf (σ_int ≈ 0.7 mas/yr, μ off by 20–35σ).  The joint model with a free profile gives
+μ = (−0.386 ± 0.021, −1.057 ± 0.016), N_dwarf ≈ 200, σ_int ≈ 0.013 mas/yr.
+
+## Empirical CMD template (`--cmd-member template`, templates.py)
+
+For ultra-faint dwarfs the member CMD cannot be learned from the field (a handful of members;
+`bgsub` then has ~2 net stars).  `templates.build_gc_template` builds a template from real
+stars instead of isochrones:
+- **Stars:** Vasiliev & Baumgardt 2021 members (P > 0.9, quality flag) of 9 metal-poor,
+  low-reddening globular clusters: M92, M15, M30, M68, NGC 5053, NGC 5466, M53, NGC 2298, M55.
+  NGC 6397 is excluded (field too crowded).  Crowded regions are cut with the catalogue source
+  density (< 30 /arcmin²) plus the C* cut; BP/RP come from Gaia DR3.
+- **Absolute magnitudes:** LVD distances, IRSA S&F11 E(B−V), A = (2.74, 3.37, 2.04) E(B−V) in (G, BP, RP).
+- **Cluster weights:** each cluster gets equal weight in M_G ∈ [−1, 4].  Evolved stars all have
+  ~0.8 M☉, so neither mass segregation nor the excluded cores bias the SGB/RGB/HB ratios.
+- **For a target:** shift by the LVD distance modulus (its error marginalised with
+  Gauss–Hermite nodes), IRSA E(B−V) at the centre, a Gaussian weight in [Fe/H] around the LVD
+  metallicity (`--template-sig-feh`, 0.3), and the target field's empirical G completeness;
+  truncate at G = 21.  G-only density for sources without BP/RP.  Joint likelihood only.
+- **Check:** shifted to Boötes I, the template's BHB and RGB match the independently selected
+  joint-model members.
+- Built file: `~/data_bootes/bp3m/pop_fit_review/templates/gc_template_metalpoor.csv`.
+
+## Synthetic tests (synthetic/)
+
+- `make_field.py`: a PARSEC (ezpadova) isochrone + its Kroupa IMF, placed at a distance and
+  injected into a real blank Gaia field.  Each member copies a real donor star of similar G:
+  photometric and astrometric errors (full covariance), BP/RP availability, RUWE, AEN, ipd,
+  DSC and C*.  G completeness is measured from the blank field.  Writes catalog.csv.gz,
+  priors.json, truth.csv, meta.json.
+- `run_grid.py`: fields over N_target × distance × seed, fit.py per named config
+  (`--gaia-csv`, `--priors-json`), resumable.
+- `analyze.py`: PM pulls (μ, σ), N_dwarf / truth, a / a_true, completeness and purity →
+  grid_runs.csv, grid_summary.csv, grid_summary.png.
+- Blank field used so far: l = 338°, b = +69.6° (RA 204.593, Dec +9.990), 1.331°, >5.6° from any
+  LVD dwarf or GC.
+
+## MW background model
+
+`fit_background_model()` (data.py) returns a dict with (B, K, 3) means, (B, K, 3, 3)
+covariances and (B, K) weights for B G-quantile bins; each star uses its own bin.
+
+- `gmm` — sklearn GMM of the *observed* distribution.  Its covariances already
+  include typical measurement noise, so they are used as-is and do **not** depend on
+  k, k₁ or the floor.  Consequence: those error-model parameters only broaden the
+  dwarf (and QSO) component, so inflating them costs nothing on the background
+  side.  This lets the sampler widen the dwarf to absorb MW stars.
+- `xd` — extreme deconvolution (`xd_fit`, Bovy+2011 EM) of the *intrinsic*
+  distribution, fitted with GAIA_MEAN_INFLATE²S_i + diag(sys)² as the noise.  In the
+  GMM likelihood and in membership, each component is convolved with that star's
+  full k(G)²S_i + S_floor (HST error model for BP3M stars), re-evaluated for every
+  posterior draw.
+- `--bg-mag-bins B > 1` stops faint (large-error, distant, low-PM) and bright
+  background stars from sharing one PM distribution.  This is a partial fix for the
+  CMD–PM correlation within the MW, which the product "CMD prior × PM likelihood"
+  otherwise ignores.
+
+Diagnostic plots draw the binned mixture flattened across bins; XD components are
+drawn with the bin's median measurement covariance added back, so they stay in
+observed space.
+
+## Quality cuts (main catalogue)
+
+Applied after RUWE < 1.4 whenever the columns are present (`--redownload` fetches them
+for old caches): |C*| < 3σ_C*(G) (Riello+2021), astrometric_excess_noise_sig ≤ 2,
+ipd_frac_multi_peak ≤ 5, classprob_dsc_combmod_galaxy ≤ 0.5 (NaN passes).
+Thresholds are in `config.py`.
 
 ## GMM model structure
 
@@ -196,7 +347,7 @@ a richer background description (K=5 by default, tunable with `--bg-components`)
 
 PyMC sampler: `nuts_sampler="numpyro"`, `target_accept=0.95`.
 
-**f_dwarf and f_star prior concentration:** Both spatial and GMM models use `concentration = 5.0` (α = f₀·5, β = (1−f₀)·5), i.e., equivalent to 5 pseudo-observations.  This is intentionally weak so the posterior can move freely; earlier higher concentrations (10/20) were found to bias results.
+**f_dwarf and f_star prior concentration:** Both spatial and GMM models use `_beta_ab(f0)`: α = f₀c, β = (1−f₀)c with c = max(5, 1/min(f₀, 1−f₀)), so the prior mean is exactly f₀ and both shapes are ≥ 1.  The earlier `max(1, f₀·5)` form silently moved the mean for small fractions (f₀ = 0.02 → Beta(1, 4.9), mean 0.17).
 
 ### 3-class model (--qso-correction)
 
@@ -234,7 +385,8 @@ All outputs go to `./gal_fitting_results/{field}/`.
 ## Performance notes
 
 - **Membership loop (step 9)**: vectorised over batches of 50 draws at a time using numpy einsum — ~50× faster than the previous per-draw Python loop.
-- **Background precomputation**: the K fixed background Gaussian components use raw `y_obs` (never shifted by `delta_pm_sys`), so their log-PDFs are constant across all posterior draws. `membership.py` precomputes these once before the batch loop, eliminating K × n_batches redundant matrix inversions (e.g. 5 × 20 = 100 → 5 total).
+- **Background precomputation**: for `--bg-model gmm` the background uses raw `y_obs` with fixed covariances, so its log-PDF is constant across draws and is computed once.  For `xd` it depends on each draw's k, k₁ and floor, and is evaluated per draw batch (`_bg_batch_logpdf`).
+- **Membership probabilities** are posterior *means* over draws (the marginal P(member)); they were medians before 2026-09-30.
 - **KDE prior**: training stars are pre-sorted by G; each query batch only sums kernels from training stars within 3 bandwidths in magnitude, reducing O(N_train) to O(N_local).
 - **JAX compilation cache**: enabled automatically at `~/.cache/pop_fit_jax`; second runs of the same model compile near-instantly.
 
@@ -263,7 +415,7 @@ The following normalizations have been verified to integrate to 1 over the surve
 
 - **Plummer**: `Σ = (1/(π·a²·q))·(1 + r²/a²)⁻²` — verified analytically ✓
 - **Sérsic n=1**: `Σ = (1/(2π·a²·q))·exp(−r/a)` — verified analytically ✓
-- **Uniform background**: `1/survey_area` where `survey_area = π·max_dist²` ✓
+- **Uniform background**: `1/gmm_survey_area`, the area of the r_ell ≤ 7 selection ellipse clipped to the Gaia cone (grid estimate, `_region_areas`); the f_dwarf-prior annulus area is clipped the same way ✓
 - **CMD normalization**: `log_norm_cmd` marginalises over the photometric selection so that `f_dwarf`/`f_star` are identified by kinematics and spatial position only, not CMD cuts ✓
 - **3-class CMD norm**: sums all three components (dwarf + K background + QSO) ✓
 - **KDE ratio**: `log_member_pdf − log_addexp(log_member_pdf, log_background_pdf)` = log P(member | CMD) ✓
@@ -273,6 +425,10 @@ The following normalizations have been verified to integrate to 1 over the surve
 **k(G) clip**: both `models.py` and `membership.py` clip the exponent `k₁·(G−G_ref)` to `[−6, 6]` before applying `exp`, preventing overflow during NUTS warmup and posterior evaluation.
 
 ## Known limitations / future work
+
+- **Outer annulus not in the likelihood**: the GMM only sees r_ell ≤ 7.  The background density measured outside enters only through the weak `f_dwarf` Beta prior, and the dwarf profile is not renormalised to the fitted region.  A misspecified mixture can therefore trade a larger `a_plummer` and `f_dwarf` for a uniform excess of MW stars.  Planned fix: fit the whole cone, with the profile normalised over it and a Poisson term.
+- **Per-star floor**: `chol_floor` models the Vasiliev & Baumgardt systematic as independent per-star noise.  It is really a field-correlated offset, degenerate with `mu_dwarf`, and belongs in the bulk-PM uncertainty.
+- **Half-light radius source**: `load_field_priors` prefers LVD `rhalf`, then `rad_sersic`, then `rcore`.  Before 2026-09-30 it used `rcore` first, i.e. a King core radius for ~40 objects (Boötes I 11.9′ vs r_h 9.97′; Draco 6.6′ vs 9.7′).
 
 - **Survey area for non-circular fields**: `FIELD_SPATIAL_CUTOFFS` imposes a hard pre-cut on the catalogue, making the effective survey non-circular, but the background normalisation still uses `π·max_dist²`. This slightly overestimates the background fraction for fields with aggressive spatial cuts.
 - **`delta_pm_sys` prior width**: currently fixed at `Normal(0, 0.1)` regardless of QSO count. A tighter prior is justified when many QSOs are available; width could be scaled as `0.1 / sqrt(N_qso / N_ref)`.
@@ -302,10 +458,10 @@ yields ~4.6× better PM precision than Gaia (measured for Leo_I).
 
 **Group B** (G > 20.7, BP3M-only — no Gaia PM solution):
 - Added as a separate population at step 7 after Group A substitution
-- Photometric prior: same KDE/profile used for Gaia stars, evaluated at Group B photometry. The KDE naturally becomes uninformative at G>20.7 where training data thins out, but provides genuine signal for stars on the isochrone sequence. Computed by concatenating Group B magnitudes with the Gaia arrays so training masks align; Group B rows are query-only.
+- Photometric prior: exactly the same KDE training configuration (mode, masks, weights) as the Gaia stars (`_cmd_prior_extra`), with Group B rows query-only. Stars without BP/RP photometry (most of Group B) get the uninformative 0.5.
 - Spatial prior: frozen step-5 posterior medians (`sp` dict); not updated by GMM
-- Background normalisation uses `hst_area` (bounding box of BP3M star positions in deg²)
-- Shares `f_dwarf`, `mu_dwarf`, and all HST error model parameters with Group A
+- Background normalisation uses `hst_area`, the occupancy-grid area of the BP3M star positions (capped at the convex hull). The earlier bounding box counted gaps between pointings, which lowered the background density.
+- Has its **own** membership fraction `f_dwarf_hst_b ~ Beta(1,1)`: faint, footprint-limited HST stars have a different member/contaminant ratio from the Gaia sample. Shares `mu_dwarf` and all HST error-model parameters with Group A. Offsets are computed from the current (possibly re-centred) field centre.
 - Membership results saved to `bp3m_group_b_membership.csv`
 
 **Star selection rule**: each star's data enters the likelihood exactly once — via either

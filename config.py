@@ -2,11 +2,14 @@ import os
 import numpy as np
 
 # --- Hardcoded data paths ---
-LVD_CATALOG_PATH = '/Users/kevinm/Downloads/dwarf_all.csv'
-GAIA_DATA_PATH   = '/Users/kevinm/Documents/UCSC/HST_Gaia_PMs/GaiaHub_results/'
+LVD_CATALOG_PATH = '/home/jupyter-kmckinnon/data_bootes/bp3m/local_volume_database/data/dwarf_all.csv'
+GAIA_DATA_PATH   = '/home/jupyter-kmckinnon/data_bootes/bp3m/GaiaHub_results/'
 # MILLIQUAS FITS file — expected in the same directory as this config file.
 # Download from https://www.quasars.org/milliquas.htm
 MILLIQUAS_PATH   = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'milliquas.fits')
+# All-sky Gaia DR3 CRF3 source_ids (gaiadr3.agn_cross_id, 1.61M), int64 .npy; built once from
+# the Heidelberg TAP.  If missing, the CRF3 sources in the cone are queried directly.
+CRF3_IDS_PATH    = '/home/jupyter-kmckinnon/data_bootes/bp3m/pop_fit_data/gaiadr3_agn_cross_id_source_ids.npy'
 
 # --- Gaia systematic error budget (Vasiliev & Baumgardt 2021) ---
 PARALLAX_SYS_ERR  = 0.011   # mas
@@ -23,6 +26,25 @@ GAIA_MIN_RADIUS_DEG       = 0.5   # minimum search radius (deg)
 GAIA_MAX_RADIUS_DEG       = 2.0   # cap to avoid excessively large downloads (deg)
 GAIA_BG_SPATIAL_THRESHOLD = 7.0   # r_ell > this (units of rhalf) → background
 GAIA_BG_MIN_STARS         = 100   # fallback: lower threshold if fewer stars found
+# Hard floor for that fallback: never call stars inside this r_ell (units of rhalf)
+# "background", even if that leaves fewer than GAIA_BG_MIN_STARS.
+GAIA_BG_MIN_THRESHOLD     = 4.0
+
+# --- Main-catalogue quality cuts (applied only when the columns are present;
+#     caches written before these columns were queried need --redownload) ---
+QUALITY_CSTAR_NSIGMA   = 3.0   # |C*| < N sigma_C*(G), Riello+2021 eq. 6 and 18
+QUALITY_AEN_SIG_MAX    = 2.0   # astrometric_excess_noise_sig
+QUALITY_IPD_MULTI_MAX  = 5     # ipd_frac_multi_peak (per cent)
+QUALITY_GALAXY_PROB_MAX = 0.5  # classprob_dsc_combmod_galaxy (NaN passes)
+
+# --- MW background kinematic model ---
+# 'gmm': sklearn GMM of the observed (error-convolved) PM+parallax distribution;
+#        fixed covariances, independent of the error-model parameters.
+# 'xd' : extreme-deconvolution GMM of the intrinsic distribution; in the GMM each
+#        star's background covariance is V_k + k(G)^2 S_i + S_floor, so the error
+#        model broadens the background and the dwarf alike.
+DEFAULT_BG_MODEL    = 'xd'
+DEFAULT_BG_MAG_BINS = 3      # >1 fits a separate background mixture per G quantile bin
 
 # Photometric membership prior: sigma on LVD bulk-motion estimate
 PRIOR_MEAN_UNCERT = 0.5  # mas/yr
@@ -104,3 +126,11 @@ FIELD_SPATIAL_CUTOFFS = {
 SAGITTARIUS_RADEC_CENTER = np.array(
     [(18 + 55/60 + 19.5/3600) * 15, -(30 + 32/60 + 43/3600)]
 )
+
+# --- Joint (extended) likelihood (--likelihood joint) ---
+JOINT_FLAG_P_QSO       = 0.90   # P(flagged as a QSO candidate | QSO): in_qso_candidates completeness
+JOINT_FLAG_P_STAR_MQ   = 1e-4   # P(MILLIQUAS match | star): chance-coincidence rate
+JOINT_LOGN_QSO_SIGMA   = 0.7    # prior width on ln N_qso around surface density × cone area
+JOINT_LOGN_DWARF_SIGMA = 1.0    # prior width on ln N_dwarf around the annulus-subtracted excess
+JOINT_LOGN_MW_SIGMA    = 1.0    # prior width on ln N_mw (the annulus pins it; kept weak)
+JOINT_CMD_LOG_FLOOR    = -25.0  # floor on every class's log CMD density

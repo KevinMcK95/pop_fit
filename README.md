@@ -9,9 +9,13 @@ Optional extensions support incorporating HST astrometry from the [BP3M pipeline
 ## Features
 
 - Automated Gaia DR3 cone-search download and caching
-- Plummer and Sérsic spatial density profiles
+- Sérsic n=1 (default) and Plummer spatial density profiles
 - 3-D photometric prior in (G, BP, RP) space via error-weighted KDE
-- Flexible MW background model: K Gaussian components pre-fit by scikit-learn
+- Flexible MW background model: K Gaussian components pre-fit by scikit-learn, or an
+  extreme-deconvolution (XD) mixture convolved per star with the fitted error model;
+  optionally split into G-magnitude bins
+- Photometric (CMD) prior with leave-one-out scoring and non-circular member
+  definitions (background-subtracted or cross-fitted)
 - HST/BP3M astrometry integration for faint stars (G ≈ 20.7–21.5)
   - v1: marginal covariances
   - v2 (z-latent): image-transformation modes as shared MCMC variables
@@ -122,16 +126,34 @@ HST proper-motion outputs from the [BP3M pipeline](https://github.com/KevinMcK95
 
 ## Quick start
 
+**Defaults (since 2026-09-30):** `--likelihood joint`, `--bg-model xd --bg-mag-bins 3`,
+`--cmd-member bgsub`, `--flag-model cmd`, `--bg-joint-cmd` (6-D MW background, K chosen by
+held-out likelihood from `--bg-joint-components 5 10 15 20`).  The joint likelihood needs
+`--qso-correction`.  The previous behaviour is
+`--likelihood conditional --bg-model gmm --bg-mag-bins 1 --cmd-member selected` (conditional mode
+ignores the joint-only flags).  Pin runs to a core block with `taskset` (see CLAUDE.md).
+
 ```bash
-# Basic run with default settings
-conda run -n pymc_new python fit.py Fornax_dSph
+# Recommended run (joint likelihood, all current defaults)
+taskset -c 32-63 python fit.py Fornax_dSph --qso-correction
+
+# Same, plus spatially correlated Gaia systematics (GP, VB21 kernels)
+taskset -c 32-63 python fit.py Fornax_dSph --qso-correction --gp-systematics
+
+# Original model
+python fit.py Fornax_dSph --qso-correction --likelihood conditional --bg-model gmm \
+    --bg-mag-bins 1 --cmd-member selected
 
 # Fast smoke-test (minimal MCMC)
 conda run -n pymc_new python fit.py Fornax_dSph \
     --draws 50 --tune 50 --chains 2 --n-member-samples 100
 
-# Sérsic profile instead of Plummer
-conda run -n pymc_new python fit.py Leo_I --spatial-profile sersic
+# Plummer profile instead of the default Sérsic n=1
+conda run -n pymc_new python fit.py Leo_I --spatial-profile plummer
+
+# Deconvolved (XD) MW background in 3 G bins + non-circular CMD prior
+conda run -n pymc_new python fit.py Bootes1 --qso-correction \
+    --bg-model xd --bg-mag-bins 3 --cmd-member crossfit --cmd-background pm-matched
 
 # QSO proper-motion zero-point correction
 conda run -n pymc_new python fit.py Sculptor_dSph --qso-correction

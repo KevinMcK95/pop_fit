@@ -9,6 +9,7 @@ import pytensor.tensor as pt
 
 from utils import get_packed_init, get_packed_init_from_cov
 from config import N_CLUSTERS, DEFAULT_BG_COMPONENTS
+from data import bg_per_star, bg_flat_for_plot
 
 # Sérsic n=1 (exponential) normalisation constant: γ(2, b₁) = Γ(2)/2
 _B1 = 1.678
@@ -57,6 +58,76 @@ def _log_spatial_dwarf_pt(r_ell, a_deg, q, profile):
     else:
         return (pt.log(1.0 / (np.pi * a_deg**2 * q))
                 - 2.0 * pt.log(1.0 + r_ell**2 / a_deg**2))
+
+
+def _beta_ab(f0, conc=5.0):
+    """
+    Beta(α, β) with mean f0 and at least `conc` pseudo-observations, keeping
+    both shape parameters ≥ 1 (unimodal, no pile-up at 0 or 1).
+
+    The previous max(1, f0·c), max(1, (1−f0)·c) form silently moved the mean:
+    for f0 = 0.02 it gave Beta(1, 4.9), mean 0.17.  Here the concentration is
+    raised instead, to 1/min(f0, 1−f0) when needed, so the mean stays at f0.
+    """
+    f0 = float(np.clip(f0, 0.001, 0.999))
+    c = max(conc, 1.0 / min(f0, 1.0 - f0))
+    return f0 * c, (1.0 - f0) * c
+
+
+def _mvn3_logp(y, mu, C):
+    """
+    Closed-form log N(y | mu, C) for 3-D Gaussians, broadcasting over leading axes.
+
+    Uses the cofactor inverse and determinant of the symmetric 3×3 C, so the
+    graph is pure elementwise arithmetic.  pm.MvNormal with batched (N,3,3)
+    covariances compiles to a per-star Cholesky loop under nutpie's numba
+    backend (~30× slower for N = 8000; ~150× slower than JAX); this form is fast
+    on every backend and gives identical values for positive-definite C.
+    """
+    a, b, c = C[..., 0, 0], C[..., 0, 1], C[..., 0, 2]
+    d, e, f = C[..., 1, 1], C[..., 1, 2], C[..., 2, 2]
+    A_ = d * f - e * e
+    B_ = c * e - b * f
+    C_ = b * e - c * d
+    D_ = a * f - c * c
+    E_ = b * c - a * e
+    F_ = a * d - b * b
+    det = a * A_ + b * B_ + c * C_
+    r = y - mu
+    x0, x1, x2 = r[..., 0], r[..., 1], r[..., 2]
+    maha = (A_ * x0 * x0 + D_ * x1 * x1 + F_ * x2 * x2
+            + 2.0 * (B_ * x0 * x1 + C_ * x0 * x2 + E_ * x1 * x2)) / det
+    return -0.5 * (3.0 * np.log(2.0 * np.pi) + pt.log(det) + maha)
+
+
+def _bg_mixture_logp(bg_model, y, gmags, S_total=None):
+    """
+    PyTensor log p(y | MW background) for N points (summed over K components).
+
+    Legacy single-bin GMM: fixed (K,3) means / (K,3,3) covariances, exactly as
+    before.  Binned and/or convolving (XD) models use per-star parameters from
+    the star's G bin; XD adds the star's full measurement covariance S_total
+    (N,3,3), so k(G), k₁ and the floor act on the background too.
+    """
+    B = len(bg_model['edges']) - 1
+    if B == 1 and not bg_model['convolve']:
+        means, covs = bg_model['means'][0], bg_model['covs'][0]
+        logw = np.log(np.maximum(bg_model['weights'][0], 1e-300))
+        parts = [logw[k] + _mvn3_logp(y, means[k], covs[k])
+                 for k in range(len(logw)) if logw[k] > -600]
+        return pm.math.logsumexp(pt.stack(parts), axis=0)
+    means_s, covs_s, logw_s = bg_per_star(bg_model, gmags)
+    K = means_s.shape[1]
+    parts = []
+    for k in range(K):
+        if np.all(logw_s[:, k] < -600):
+            continue
+        cov_k = pt.as_tensor_variable(covs_s[:, k])
+        if bg_model['convolve']:
+            cov_k = cov_k + S_total
+        parts.append(logw_s[:, k] +
+                     _mvn3_logp(y, means_s[:, k], cov_k))
+    return pm.math.logsumexp(pt.stack(parts), axis=0)
 
 
 # ---------------------------------------------------------------------------
@@ -175,12 +246,8 @@ def build_spatial_model(pos_obs, log_prior_ws, survey_area,
         # Field-level membership fraction (Beta prior, concentration ≈ 10)
         if f_dwarf_prior is not None:
             _f0   = float(np.clip(f_dwarf_prior, 0.001, 0.999))
-            # _conc = 10.0
-            _conc = 5.0
-            f_dwarf_sp = pm.Beta("f_dwarf",
-                                  alpha=max(1.0, _f0 * _conc),
-                                  beta =max(1.0, (1.0 - _f0) * _conc),
-                                  initval=_f0)
+            _a, _b = _beta_ab(_f0)
+            f_dwarf_sp = pm.Beta("f_dwarf", alpha=_a, beta=_b, initval=_f0)
         else:
             f_dwarf_sp = pm.Beta("f_dwarf", alpha=1.0, beta=1.0, initval=0.5)
 
@@ -243,18 +310,35 @@ def _merge_prior_into_trace(trace, prior_samples):
             pass  # prior diagnostics unavailable; run continues normally
 
 
-def _sample(model, draws, tune, chains, seed, sampler, sampler_threads):
-    """Run pm.sample with the requested NUTS backend."""
+def _sample(model, draws, tune, chains, seed, sampler, sampler_threads,
+            nutpie_backend='jax'):
+    """
+    Run pm.sample with the requested NUTS backend.
+
+    nutpie compiles the model with *nutpie_backend*.  'jax' is the default: the
+    logp+gradient of the Boötes I GMM (7.7k stars, 3-class) costs 0.14 ms under
+    JAX vs 4.3 ms under numba, and each chain's gradient runs on one thread, so
+    extra cores do not compensate.  numpyro always uses JAX.
+    """
     if sampler == 'nutpie':
         import os
         os.environ['RAYON_NUM_THREADS'] = str(sampler_threads)
-        return pm.sample(
-            nuts_sampler='nutpie',
-            chains=chains,
-            tune=tune,
+        import nutpie
+        kw = ({'backend': 'jax', 'gradient_backend': 'jax'} if nutpie_backend == 'jax'
+              else {'backend': 'numba', 'gradient_backend': 'pytensor'})
+        # Called directly rather than via pm.sample: the JAX backend "freezes"
+        # the model graph by default, which fails for variables with initval=,
+        # and pm.sample does not forward freeze_model.  (pm.sample would only
+        # add pm.Data constants/observations, which this model has none of.)
+        compiled = nutpie.compile_pymc_model(model, freeze_model=False, **kw)
+        return nutpie.sample(
+            compiled,
             draws=draws,
+            tune=tune,
+            chains=chains,
             target_accept=0.95,
-            random_seed=seed,
+            seed=int(seed),
+            progress_bar=False,
         )
     else:
         _setup_jax_cache()
@@ -270,10 +354,12 @@ def _sample(model, draws, tune, chains, seed, sampler, sampler_threads):
 
 
 def run_spatial_model(model, draws=1000, tune=100, chains=4, seed=42,
-                      sampler='numpyro', sampler_threads=8):
+                      sampler='numpyro', sampler_threads=8,
+                      nutpie_backend='jax'):
     """Sample the spatial model and return the trace (with prior predictive)."""
     with model:
-        trace = _sample(model, draws, tune, chains, seed, sampler, sampler_threads)
+        trace = _sample(model, draws, tune, chains, seed, sampler, sampler_threads,
+                        nutpie_backend=nutpie_backend)
         try:
             # PyMC 5 / ArviZ 0.18+: idata= adds prior in-place
             pm.sample_prior_predictive(draws=10000, idata=trace)
@@ -315,7 +401,7 @@ def extract_spatial_posterior(trace):
 
 def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
                      priors, spatial_posterior,
-                     bg_means, bg_covs, bg_weights,
+                     bg_model,
                      gmags_obs=None, spatial_profile='plummer',
                      f_dwarf_prior=None,
                      y_obs_qso=None, S_obs_qso=None, gmags_qso=None,
@@ -328,7 +414,11 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
                      log_prior_ws_hst_b=None,
                      hst_pm_sys_init=None,
                      S_latent_hst_a=None,
-                     S_latent_hst_b=None):
+                     S_latent_hst_b=None,
+                     gmags_hst_b=None,
+                     f_dwarf_hst_b_prior=None,
+                     fixed_spatial=None,
+                     qso_drift=None, qso_drift_train=None):
     """
     Build the GMM (dwarf + K pre-fit background components) with:
       - Elliptical Plummer or Sérsic spatial prior for the dwarf
@@ -346,9 +436,9 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
     survey_area    : float
     priors         : dict from load_field_priors
     spatial_posterior : dict from extract_spatial_posterior
-    bg_means  : (K, 3)   pre-fit MW background component means (numpy)
-    bg_covs   : (K, 3, 3) pre-fit MW background component covariances (numpy)
-    bg_weights: (K,)     pre-fit MW background mixing weights (numpy)
+    bg_model  : dict from data.fit_background_model (or bg_model_from_legacy):
+                (B,K,3) means, (B,K,3,3) covariances, (B,K) weights per G bin;
+                'convolve' = True for the deconvolved (XD) model.
     gmags_obs       : (N,) G magnitudes (for k(G)); uses k(G)=k₀ if None
     spatial_profile : 'plummer' or 'sersic'
     f_dwarf_prior   : float or None
@@ -392,6 +482,19 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
         Z-latent sensitivity matrices for BP3M Group B (v2 mode).  Shares
         the same z variable as Group A.  y_obs_hst_b must use conditional
         means and S_obs_hst_b must use conditional covariances.
+    gmags_hst_b : (N_B,) or None
+        Group B G magnitudes (selects the background G bin).
+    fixed_spatial : dict or None
+        If given (same keys as spatial_posterior), the density profile is held
+        fixed at these values instead of being fitted jointly with the
+        astrometry.  The five spatial quantities are still recorded as
+        (constant) Deterministics under their usual names so the trace,
+        summaries and membership code work unchanged.
+    f_dwarf_hst_b_prior : float or None
+        Prior mean for Group B's own membership fraction `f_dwarf_hst_b`.
+        Group B (faint, HST-only, footprint-limited) has a different
+        member/contaminant ratio from the Gaia sample, so it does not share
+        f_dwarf.  None → Beta(1, 1).
 
     Returns
     -------
@@ -427,53 +530,62 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
         for j in range(2,len(log_prior_ws[0])):
             log_pw_bg = np.logaddexp(log_pw_bg, log_prior_ws[:,j])
 
-    K             = len(bg_weights)
-    log_bg_w      = np.log(np.maximum(bg_weights, 1e-300))            # (K,)
+    _bg_flat_means, _bg_flat_covs, _bg_flat_w = bg_flat_for_plot(bg_model)
 
     with pm.Model() as model:
 
-        # --- Spatial parameters (tightened by spatial model posterior) ---
-        # Minimum sigmas guard against degenerate (zero-spread) spatial posteriors.
-        _sig_dra  = max(float(new_dra_err)  * 5, 0.1)   # arcmin
-        _sig_ddec = max(float(new_ddec_err) * 5, 0.1)
-        _sig_a    = max(float(new_a_err)    * 5, float(new_a) * 0.2, 0.1)
-        _sig_ell  = max(float(new_ell_err)  * 5, 0.02)
-        _sig_pa   = max(float(new_pa_err)   * 5, 5.0)   # degrees
+        if fixed_spatial is not None:
+            # Density profile held fixed (--fix-spatial); constants, not free parameters.
+            _c = lambda v: pt.as_tensor_variable(np.float64(v))
+            delta_ra    = pm.Deterministic("delta_ra_center",  _c(fixed_spatial['new_delta_ra_center']))
+            delta_dec   = pm.Deterministic("delta_dec_center", _c(fixed_spatial['new_delta_dec_center']))
+            a_plummer   = pm.Deterministic("a_plummer",        _c(fixed_spatial['new_a_plummer']))
+            ellipticity = pm.Deterministic("ellipticity",      _c(fixed_spatial['new_ellipticity']))
+            q      = 1.0 - ellipticity
+            pa_deg = _c(fixed_spatial['new_pa_deg'])
+        else:
+            # --- Spatial parameters (tightened by spatial model posterior) ---
+            # Minimum sigmas guard against degenerate (zero-spread) spatial posteriors.
+            _sig_dra  = max(float(new_dra_err)  * 5, 0.1)   # arcmin
+            _sig_ddec = max(float(new_ddec_err) * 5, 0.1)
+            _sig_a    = max(float(new_a_err)    * 5, float(new_a) * 0.2, 0.1)
+            _sig_ell  = max(float(new_ell_err)  * 5, 0.02)
+            _sig_pa   = max(float(new_pa_err)   * 5, 5.0)   # degrees
 
-        delta_ra  = pm.Normal("delta_ra_center",
-                              mu=new_dra,  sigma=_sig_dra,
-                              initval=float(new_dra))
-        delta_dec = pm.Normal("delta_dec_center",
-                              mu=new_ddec, sigma=_sig_ddec,
-                              initval=float(new_ddec))
-        _a_lower_gmm = max(0.01, float(new_a) / 10.0)
-        _a_upper_gmm = float(new_a) * 4.0
-        a_plummer = pm.TruncatedNormal("a_plummer",
-                                        mu=new_a, sigma=_sig_a,
-                                        lower=_a_lower_gmm,
-                                        upper=_a_upper_gmm,
-                                        initval=float(np.clip(new_a, _a_lower_gmm, _a_upper_gmm)))
-        ellipticity = pm.TruncatedNormal("ellipticity",
-                                          mu=new_ell, sigma=_sig_ell,
-                                          lower=0, upper=0.99,
-                                          initval=float(np.clip(new_ell, 0.02, 0.95)))
-        q      = 1.0 - ellipticity
-        #use VonMises (instead of normal) for cyclical PA definition 
-        #and also ensure it is restricted to 0 to 180 degrees
-        #but also making sure that the mean is not right at the boundary
-        # pa_rad = pm.VonMises("pa_rad", 
-        #                         mu=np.radians((new_pa%180) * 2), 
-        #                         kappa=1.0 / (np.radians(_sig_pa*2) ** 2), 
-        #                         initval=np.radians((new_pa%180) * 2))
-        # pa_deg = 0.5 * pa_rad * 180.0/np.pi
-        dpa_rad = pm.VonMises("dpa_rad", 
-                                mu=0, 
-                                kappa=1.0 / (np.radians(_sig_pa*2) ** 2), 
-                                initval=0)
-        pa_deg = new_pa%180 + 0.5 * dpa_rad * 180.0/np.pi
+            delta_ra  = pm.Normal("delta_ra_center",
+                                  mu=new_dra,  sigma=_sig_dra,
+                                  initval=float(new_dra))
+            delta_dec = pm.Normal("delta_dec_center",
+                                  mu=new_ddec, sigma=_sig_ddec,
+                                  initval=float(new_ddec))
+            _a_lower_gmm = max(0.01, float(new_a) / 10.0)
+            _a_upper_gmm = float(new_a) * 4.0
+            a_plummer = pm.TruncatedNormal("a_plummer",
+                                            mu=new_a, sigma=_sig_a,
+                                            lower=_a_lower_gmm,
+                                            upper=_a_upper_gmm,
+                                            initval=float(np.clip(new_a, _a_lower_gmm, _a_upper_gmm)))
+            ellipticity = pm.TruncatedNormal("ellipticity",
+                                              mu=new_ell, sigma=_sig_ell,
+                                              lower=0, upper=0.99,
+                                              initval=float(np.clip(new_ell, 0.02, 0.95)))
+            q      = 1.0 - ellipticity
+            #use VonMises (instead of normal) for cyclical PA definition 
+            #and also ensure it is restricted to 0 to 180 degrees
+            #but also making sure that the mean is not right at the boundary
+            # pa_rad = pm.VonMises("pa_rad", 
+            #                         mu=np.radians((new_pa%180) * 2), 
+            #                         kappa=1.0 / (np.radians(_sig_pa*2) ** 2), 
+            #                         initval=np.radians((new_pa%180) * 2))
+            # pa_deg = 0.5 * pa_rad * 180.0/np.pi
+            dpa_rad = pm.VonMises("dpa_rad", 
+                                    mu=0, 
+                                    kappa=1.0 / (np.radians(_sig_pa*2) ** 2), 
+                                    initval=0)
+            pa_deg = new_pa%180 + 0.5 * dpa_rad * 180.0/np.pi
 
-        # pa_deg = pm.Normal("pa_deg", mu=new_pa, sigma=_sig_pa,
-        #                    initval=float(new_pa))
+            # pa_deg = pm.Normal("pa_deg", mu=new_pa, sigma=_sig_pa,
+            #                    initval=float(new_pa))
 
         # Elliptical radius
         theta   = (pa_deg + 90.0) * (np.pi / 180.0)
@@ -619,11 +731,8 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
         # P(dwarf) = f_star × f_dwarf.  Concentration ≈ 5 keeps the prior weak.
         if f_dwarf_prior is not None:
             _f0   = float(np.clip(f_dwarf_prior, 0.001, 0.999))
-            _conc = 5.0
-            f_dwarf = pm.Beta("f_dwarf",
-                               alpha=max(1.0, _f0 * _conc),
-                               beta =max(1.0, (1.0 - _f0) * _conc),
-                               initval=_f0)
+            _a, _b = _beta_ab(_f0)
+            f_dwarf = pm.Beta("f_dwarf", alpha=_a, beta=_b, initval=_f0)
         else:
             f_dwarf = pm.Beta("f_dwarf", alpha=1.0, beta=1.0, initval=0.5)
 
@@ -631,37 +740,30 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
         if has_3class:
             _f_qso   = float(np.clip(f_qso_prior if f_qso_prior is not None
                                      else 0.05, 0.001, 0.999))
-            _conc_fs = 5.0
-            f_star   = pm.Beta("f_star",
-                                alpha=max(1.0, (1.0 - _f_qso) * _conc_fs),
-                                beta =max(1.0, _f_qso           * _conc_fs),
+            _b_fs, _a_fs = _beta_ab(_f_qso)      # mean of f_star = 1 − f_qso
+            f_star   = pm.Beta("f_star", alpha=_a_fs, beta=_b_fs,
                                 initval=float(np.clip(1.0 - _f_qso, 0.01, 0.99)))
             log_fstar = pt.log(f_star)
         else:
             log_fstar = pt.as_tensor_variable(np.float64(0.0))  # log(1) — no QSO class
 
         # --- Dwarf kinematic likelihood ---
-        comp_dwarf = pm.MvNormal.dist(mu=mu_dwarf,
-                                       cov=intrinsic_cov_dwarf + S_obs_total)
-        logL_dwarf = pm.logp(comp_dwarf, y_obs_eff)              # (N,)
+        logL_dwarf = _mvn3_logp(y_obs_eff, mu_dwarf,
+                                intrinsic_cov_dwarf + S_obs_total)  # (N,)
         log_p_dwarf = (log_fstar + pt.log(f_dwarf) + logL_dwarf
                        + log_spatial_dwarf + log_prior_ws[:, 0])
 
-        # --- K fixed background components (sklearn pre-fit, no new MCMC params) ---
-        # bg_covs[k] is the sklearn total observed covariance (intrinsic + average
-        # measurement noise).  We do NOT add S_obs_total to avoid double-counting.
-        # Background uses raw y_obs (not shifted): the PM zero-point shift is small
-        # relative to the spread of each background component, so decoupling the
-        # background from delta_pm_sys simplifies the posterior and speeds sampling.
-        logL_bg_parts = []
-        for k_idx in range(K):
-            comp_bg   = pm.MvNormal.dist(mu=bg_means[k_idx],
-                                          cov=bg_covs[k_idx])
-            logL_bg_k = pm.logp(comp_bg, y_obs)                 # (N,) raw y_obs
-            logL_bg_parts.append(log_bg_w[k_idx] + logL_bg_k)
-
-        # logsumexp over K background components, then add spatial + photometric weight
-        logL_bg_mix = pm.math.logsumexp(pt.stack(logL_bg_parts), axis=0)  # (N,)
+        # --- MW background (pre-fit mixture, no new MCMC params) ---
+        # Legacy GMM: component covariances are the total observed spread
+        # (intrinsic + typical noise), so S_obs_total is NOT added.  XD: the
+        # components are intrinsic and each star's own S_obs_total is added,
+        # so the error-model parameters broaden the background as well as the
+        # dwarf (otherwise inflating k/k₁/floor only ever helps the dwarf).
+        # Background uses raw y_obs (not shifted): the fit was made to raw
+        # observed PMs, which carry the same zero-point.
+        _gm_main = (gmags_obs if gmags_obs is not None
+                    else np.full(len(y_obs), np.nan))
+        logL_bg_mix = _bg_mixture_logp(bg_model, y_obs, _gm_main, S_obs_total)  # (N,)
         log_p_bg    = (log_fstar + pt.log(1.0 - f_dwarf) + logL_bg_mix
                        + log_spatial_mw + log_pw_bg)
 
@@ -670,8 +772,9 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
         # 0.  Only measurement errors + floor contribute to the covariance.
         if has_3class:
             log_prior_qso_pt = pt.as_tensor_variable(log_prior_qso.astype(np.float64))
-            comp_qso_main    = pm.MvNormal.dist(mu=pt.zeros(3), cov=S_obs_total)
-            logL_qso_main    = pm.logp(comp_qso_main, y_obs_eff)      # (N,)
+            _qmu = (np.column_stack([qso_drift, np.zeros(len(qso_drift))])
+                    if qso_drift is not None else np.zeros((1, 3)))   # secular aberration
+            logL_qso_main    = _mvn3_logp(y_obs_eff, _qmu, S_obs_total)  # (N,)
             log_p_qso        = (pt.log(1.0 - f_star) + logL_qso_main
                                 + log_spatial_mw + log_prior_qso_pt)
 
@@ -710,7 +813,7 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
 
         # --- Soft ordering constraint: dwarf intrinsic dispersion << background ---
         mean_bg_var = float(
-            bg_weights @ np.array([np.trace(c) for c in bg_covs])
+            _bg_flat_w @ np.array([np.trace(c) for c in _bg_flat_covs]) / _bg_flat_w.sum()
         )
         var_dwarf = pt.sum(pt.diag(intrinsic_cov_dwarf))
         excess = pt.maximum(0.0, var_dwarf - mean_bg_var)
@@ -742,8 +845,9 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
                            + S_floor[None, :, :])
 
             # QSO kinematic likelihood: zero-mean MvNormal in shifted Gaia frame (M,)
-            comp_qso_train = pm.MvNormal.dist(mu=pm_shift_gaia, cov=S_total_qso)
-            logL_qso_train = pm.logp(comp_qso_train, y_obs_qso_pt)
+            _qmu_t = (np.column_stack([qso_drift_train, np.zeros(len(qso_drift_train))])
+                      if qso_drift_train is not None else 0.0)
+            logL_qso_train = _mvn3_logp(y_obs_qso_pt, pm_shift_gaia + _qmu_t, S_total_qso)
 
             if log_prior_qso_train is not None:
                 # Soft mixture: P(QSO|catalog) * L_qso + P(star|catalog) * L_bg
@@ -753,14 +857,10 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
 
                 # Background likelihood for training sources: raw y_obs_qso (no
                 # shift), same K-component pre-fit GMM as the main field.
-                bg_logL_train = []
-                for k_idx in range(K):
-                    comp_bg_t = pm.MvNormal.dist(mu=bg_means[k_idx],
-                                                  cov=bg_covs[k_idx])
-                    bg_logL_train.append(log_bg_w[k_idx]
-                                         + pm.logp(comp_bg_t, y_obs_qso_pt))
-                logL_bg_train = pm.math.logsumexp(
-                    pt.stack(bg_logL_train), axis=0)               # (M,)
+                _gm_q = (gmags_qso if gmags_qso is not None
+                         else np.full(M_qso, np.nan))
+                logL_bg_train = _bg_mixture_logp(bg_model, y_obs_qso_pt, _gm_q,
+                                                 S_total_qso)      # (M,)
 
                 logL_qso_soft = pm.math.logsumexp(
                     pt.stack([log_pq_t + logL_qso_train,
@@ -796,27 +896,31 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
                 y_z_corr_b  = (S_lat_b_pt * z_latent[None, None, :]).sum(axis=-1)
                 y_eff_b     = y_eff_b + y_z_corr_b
 
-            comp_b_dw   = pm.MvNormal.dist(
-                mu=mu_dwarf, cov=intrinsic_cov_dwarf + S_total_b)
-            logL_b_dw   = pm.logp(comp_b_dw, y_eff_b)               # (N_B,)
-            log_p_b_dw  = (pt.log(f_dwarf) + logL_b_dw
+            # Group B has its own membership fraction (different depth,
+            # footprint and luminosity-function regime from the Gaia sample).
+            if f_dwarf_hst_b_prior is not None:
+                _fb0 = float(np.clip(f_dwarf_hst_b_prior, 0.001, 0.999))
+                _ab, _bb = _beta_ab(_fb0)
+                f_dwarf_b = pm.Beta("f_dwarf_hst_b", alpha=_ab, beta=_bb, initval=_fb0)
+            else:
+                f_dwarf_b = pm.Beta("f_dwarf_hst_b", alpha=1.0, beta=1.0, initval=0.5)
+
+            logL_b_dw   = _mvn3_logp(y_eff_b, mu_dwarf,
+                                     intrinsic_cov_dwarf + S_total_b)  # (N_B,)
+            log_p_b_dw  = (pt.log(f_dwarf_b) + logL_b_dw
                            + log_sp_b_pt + _lpws_b[:, 0])
 
-            logL_b_bg_parts = []
-            for k_idx in range(K):
-                comp_b_bg_k = pm.MvNormal.dist(mu=bg_means[k_idx],
-                                                cov=bg_covs[k_idx])
-                logL_b_bg_parts.append(
-                    log_bg_w[k_idx] + pm.logp(comp_b_bg_k, y_obs_b_pt))
-            logL_b_bg_mix = pm.math.logsumexp(
-                pt.stack(logL_b_bg_parts), axis=0)                   # (N_B,)
-            log_p_b_bg  = (pt.log(1.0 - f_dwarf) + logL_b_bg_mix
+            _gm_b = (gmags_hst_b if gmags_hst_b is not None
+                     else np.full(N_B, np.nan))
+            logL_b_bg_mix = _bg_mixture_logp(bg_model, y_obs_b_pt, _gm_b,
+                                             S_total_b)              # (N_B,)
+            log_p_b_bg  = (pt.log(1.0 - f_dwarf_b) + logL_b_bg_mix
                            + log_sp_b_mw + _lpw_bg_b)
 
             log_p_b_floor = pt.full_like(log_p_b_dw, np.log(1e-300))
             log_norm_b    = pm.math.logsumexp(
-                pt.stack([pt.log(f_dwarf)       + _lpws_b[:, 0],
-                          pt.log(1.0 - f_dwarf) + _lpw_bg_b]),
+                pt.stack([pt.log(f_dwarf_b)       + _lpws_b[:, 0],
+                          pt.log(1.0 - f_dwarf_b) + _lpw_bg_b]),
                 axis=0,
             )
             logL_b_all = pm.math.logsumexp(
@@ -845,10 +949,12 @@ def build_gmm_model(pos_obs, y_obs, S_obs, log_prior_ws, survey_area,
 
 
 def run_gmm_model(model, draws=2000, tune=2000, chains=4, seed=42,
-                  sampler='numpyro', sampler_threads=8):
+                  sampler='numpyro', sampler_threads=8,
+                  nutpie_backend='jax'):
     """Sample the GMM and return the trace (with prior predictive)."""
     with model:
-        trace = _sample(model, draws, tune, chains, seed, sampler, sampler_threads)
+        trace = _sample(model, draws, tune, chains, seed, sampler, sampler_threads,
+                        nutpie_backend=nutpie_backend)
         try:
             # PyMC 5 / ArviZ 0.18+: idata= adds prior in-place
             pm.sample_prior_predictive(draws=10000, idata=trace)

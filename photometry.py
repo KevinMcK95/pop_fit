@@ -254,7 +254,7 @@ def _kde_logpdf_3d(query_g, query_bp, query_rp,
                     train_g, train_bp, train_rp,
                     train_g_err, train_bp_err, train_rp_err,
                     min_bw_g=0.15, min_bw_bp=0.05, min_bw_rp=0.05,
-                    batch_size=500):
+                    batch_size=500, train_w=None, normalise=True):
     """
     Variable-bandwidth 3-D KDE in (G, BP, RP) magnitude space.
 
@@ -262,19 +262,33 @@ def _kde_logpdf_3d(query_g, query_bp, query_rp,
     sqrt(σ_train² + σ_query² + min_bw²).  Using the three magnitudes directly
     avoids introducing artificial correlations that arise when working in
     colour-difference space (e.g. BP−G, RP−G would both share the G error).
-    Returns log-density (N_query,), normalised by N_train.
+
+    train_w   : optional (N_train,) non-negative kernel weights (default 1).
+    normalise : if True return log[Σ w_j K_j / Σ w_j] (a density); otherwise
+                the unnormalised log Σ w_j K_j (needed for leave-one-out and
+                statistical background subtraction).
 
     Speed: training stars are sorted by G; each query batch sums only the
     training stars within 3 × max_bw in G magnitude.
     """
+    if train_w is None:
+        train_w = np.ones(len(train_g))
+    train_w = np.asarray(train_w, dtype=float)
+    pos = train_w > 0
+    train_g, train_bp, train_rp = train_g[pos], train_bp[pos], train_rp[pos]
+    train_g_err, train_bp_err, train_rp_err = train_g_err[pos], train_bp_err[pos], train_rp_err[pos]
+    train_w = train_w[pos]
+    N_q = len(query_g)
+    if len(train_g) == 0:
+        return np.full(N_q, -np.inf)
     sort_idx = np.argsort(train_g)
     s_g   = train_g[sort_idx];   s_ge  = train_g_err[sort_idx]
     s_bp  = train_bp[sort_idx];  s_bpe = train_bp_err[sort_idx]
     s_rp  = train_rp[sort_idx];  s_rpe = train_rp_err[sort_idx]
+    s_lw  = np.log(train_w[sort_idx])
     max_train_bw_g = np.sqrt(np.max(s_ge)**2 + min_bw_g**2)
 
-    N_q      = len(query_g)
-    log_N    = np.log(len(train_g))
+    log_norm = np.log(train_w.sum()) if normalise else 0.0
     log_dens = np.empty(N_q)
 
     for start in range(0, N_q, batch_size):
@@ -301,36 +315,99 @@ def _kde_logpdf_3d(query_g, query_bp, query_rp,
         bw_g  = np.sqrt(t_ge[:, None]**2  + qge_b[None, :]**2  + min_bw_g**2)
         bw_bp = np.sqrt(t_bpe[:, None]**2 + qbpe_b[None, :]**2 + min_bw_bp**2)
         bw_rp = np.sqrt(t_rpe[:, None]**2 + qrpe_b[None, :]**2 + min_bw_rp**2)
-        log_k = (stats.norm.logpdf(dg,  scale=bw_g) +
+        log_k = (s_lw[lo:hi, None] +
+                 stats.norm.logpdf(dg,  scale=bw_g) +
                  stats.norm.logpdf(dbp, scale=bw_bp) +
                  stats.norm.logpdf(drp, scale=bw_rp))
-        log_dens[sl] = logsumexp(log_k, axis=0) - log_N
+        log_dens[sl] = logsumexp(log_k, axis=0) - log_norm
 
     return log_dens
+
+
+def _self_kernel_log(g_err, bp_err, rp_err, min_bw_g, min_bw_bp, min_bw_rp):
+    """log K(x_i, x_i): the kernel a training star contributes at its own position."""
+    return (stats.norm.logpdf(0.0, scale=np.sqrt(2 * g_err**2  + min_bw_g**2)) +
+            stats.norm.logpdf(0.0, scale=np.sqrt(2 * bp_err**2 + min_bw_bp**2)) +
+            stats.norm.logpdf(0.0, scale=np.sqrt(2 * rp_err**2 + min_bw_rp**2)))
+
+
+def _logsubexp(a, b):
+    """log(exp(a) - exp(b)) for a >= b; -inf where the difference is <= 0."""
+    with np.errstate(divide='ignore', invalid='ignore'):
+        out = a + np.log1p(-np.exp(np.minimum(b - a, 0.0)))
+    return np.where(b < a, out, -np.inf)
+
+
+def _weighted_log_sum(query, train_idx, w, mags, kw, loo_mask=None):
+    """
+    Unnormalised log Σ_j w_j K(query, j) over training rows *train_idx*,
+    with each query star's own kernel removed when it is itself a training
+    star (leave-one-out).  *query* is an index array into the full catalogue.
+    """
+    (gm, bpm, rpm) = mags
+    e = lambda a, i: np.clip(a[i, 1], 0.001, np.inf)
+    ld = _kde_logpdf_3d(gm[query, 0], bpm[query, 0], rpm[query, 0],
+                        e(gm, query), e(bpm, query), e(rpm, query),
+                        gm[train_idx, 0], bpm[train_idx, 0], rpm[train_idx, 0],
+                        e(gm, train_idx), e(bpm, train_idx), e(rpm, train_idx),
+                        train_w=w, normalise=False, **kw)
+    # leave-one-out: subtract w_i K_ii for query stars that are in the training set
+    w_full = np.zeros(len(gm))
+    w_full[train_idx] = w
+    wq = w_full[query]
+    self_in = wq > 0
+    if self_in.any():
+        q_in = query[self_in]
+        lk = (np.log(wq[self_in]) +
+              _self_kernel_log(e(gm, q_in), e(bpm, q_in), e(rpm, q_in),
+                               kw['min_bw_g'], kw['min_bw_bp'], kw['min_bw_rp']))
+        ld[self_in] = _logsubexp(ld[self_in], lk)
+    return ld
+
+
+def _ratio_to_prior(member_ld, bg_ld):
+    """
+    log P(member | CMD) = log[p_m / (p_m + p_b)], clipped to [0.01, 0.99].
+    Stars with no kernel support in either density (both -inf, e.g. fainter
+    than every training star) get the uninformative log(0.5) instead of NaN.
+    """
+    both_empty = ~np.isfinite(member_ld) & ~np.isfinite(bg_ld)
+    with np.errstate(invalid='ignore'):
+        lp = member_ld - np.logaddexp(member_ld, bg_ld)
+    lp = np.where(both_empty, np.log(0.5), lp)
+    return np.clip(lp, np.log(0.01), np.log(0.99))
 
 
 def compute_photometric_prior_kde(gmags, rpmags, bpmags, keep_member,
                                    keep_background, gmag_limit,
                                    min_bw_g=0.15, min_bw_c=0.05,
-                                   max_train=3000):
+                                   max_train=3000, member_mode='selected',
+                                   area_ratio=None, member_weights=None,
+                                   background_weights=None, folds=None,
+                                   verbose=True):
     """
-    Compute per-star log-probability of galaxy membership using a 3-D
-    error-weighted KDE in (G, BP, RP) magnitude space.
+    Per-star log P(member | CMD) from 3-D error-weighted KDEs in (G, BP, RP).
 
-    Working directly in magnitude space avoids the spurious correlations that
-    arise when using colour differences (e.g. BP−G and RP−G both share the G
-    error).  Each training star contributes a Gaussian kernel independently in
-    G, BP, and RP, with per-star bandwidths sqrt(σ_train² + σ_query² + min_bw²).
+    Each training star contributes a Gaussian kernel independently in G, BP
+    and RP with bandwidth sqrt(σ_train² + σ_query² + min_bw²).  A training star
+    never contributes its own kernel to its own score (leave-one-out), so
+    membership in the training set is not self-confirming.
 
-    Parameters
-    ----------
-    gmags, rpmags, bpmags : (N, 2) arrays of [value, error]
-    keep_member     : bool mask – defines the member (galaxy) training set
-    keep_background : bool mask – defines the MW background training set
-    gmag_limit      : bright-end G cutoff (bins brighter than this are excluded)
-    min_bw_g        : minimum bandwidth in G magnitude
-    min_bw_c        : minimum bandwidth in BP and RP individually
-    max_train       : random sub-sample cap for training sets (for speed)
+    member_mode
+      'selected' : member density = KDE of the *keep_member* stars (original).
+      'bgsub'    : statistical background subtraction.  member density ∝
+                   [Σ_member K − area_ratio · Σ_background K]_+, i.e. the
+                   inner selection minus the expected contaminants, estimated
+                   from *keep_background* scaled by area_ratio = A_member /
+                   A_background.  keep_background must use the same non-
+                   spatial (PM, quality) selection as keep_member.
+      'crossfit' : member / background densities are weighted by
+                   member_weights r_j and background_weights (default 1 − r_j)
+                   over the stars in keep_member / keep_background, where r_j
+                   are CMD-free (spatial + kinematic) membership
+                   probabilities.  Stars are split into *folds* (int array,
+                   −1 = never used for training); a star in fold f is scored
+                   using training stars from the other folds only.
 
     Returns
     -------
@@ -346,48 +423,97 @@ def compute_photometric_prior_kde(gmags, rpmags, bpmags, keep_member,
 
     m_mask = keep_member     & valid & bright_cut
     b_mask = keep_background & valid & bright_cut
-    q_mask = valid
+    q_idx  = np.where(valid)[0]
+    prior_log_probs = np.full(len(gmags), np.log(0.5))
 
     if m_mask.sum() < 3:
-        return np.full(len(gmags), np.log(0.5))
+        return prior_log_probs
 
     def _subsample(mask, n):
         idx = np.where(mask)[0]
         if len(idx) > n:
-            idx = rng.choice(idx, n, replace=False)
+            idx = np.sort(rng.choice(idx, n, replace=False))
         return idx
+
+    mags = (gmags, bpmags, rpmags)
+    kw = dict(min_bw_g=min_bw_g, min_bw_bp=min_bw_c, min_bw_rp=min_bw_c)
+
+    if member_mode == 'crossfit':
+        if member_weights is None or folds is None:
+            raise ValueError("member_mode='crossfit' needs member_weights and folds")
+        r = np.clip(np.asarray(member_weights, dtype=float), 0.0, 1.0)
+        wb_all = (1.0 - r) if background_weights is None else np.asarray(background_weights, float)
+        folds = np.asarray(folds)
+        member_ld = np.full(len(q_idx), -np.inf)
+        bg_ld     = np.full(len(q_idx), -np.inf)
+        fold_ids = np.unique(folds[folds >= 0])
+        q_fold = folds[q_idx]
+        for f in fold_ids:
+            # stars outside all folds (-1) are scored with the first fold's complement
+            qsel = (q_fold == f) | ((q_fold < 0) & (f == fold_ids[0]))
+            if not qsel.any():
+                continue
+            m_idx = _subsample(m_mask & (folds != f) & (folds >= 0) & (r > 0), max_train)
+            b_idx = _subsample(b_mask & (folds != f) & (folds >= 0) & (wb_all > 0), max_train)
+            qi = q_idx[qsel]
+            lm = _kde_logpdf_3d(*_q(mags, qi), *_t(mags, m_idx), train_w=r[m_idx], **kw)
+            lb = _kde_logpdf_3d(*_q(mags, qi), *_t(mags, b_idx), train_w=wb_all[b_idx], **kw)
+            member_ld[qsel], bg_ld[qsel] = lm, lb
+        prior_log_probs[q_idx] = _ratio_to_prior(member_ld, bg_ld)
+        return prior_log_probs
 
     m_idx = _subsample(m_mask, max_train)
     b_idx = _subsample(b_mask, max_train) if b_mask.sum() >= 3 else None
+    # Subsampling rescales the kernel sums; carry the factor so that the
+    # background subtraction below compares like with like.
+    m_scale = m_mask.sum() / len(m_idx)
+    lm_sum = _weighted_log_sum(q_idx, m_idx, np.ones(len(m_idx)), mags, kw) + np.log(m_scale)
 
-    q_g   = gmags[q_mask, 0];  q_ge  = np.clip(gmags[q_mask, 1],  0.001, np.inf)
-    q_bp  = bpmags[q_mask, 0]; q_bpe = np.clip(bpmags[q_mask, 1], 0.001, np.inf)
-    q_rp  = rpmags[q_mask, 0]; q_rpe = np.clip(rpmags[q_mask, 1], 0.001, np.inf)
-
-    kw = dict(min_bw_g=min_bw_g, min_bw_bp=min_bw_c, min_bw_rp=min_bw_c)
-
-    def _errs(arr, idx):
-        return np.clip(arr[idx, 1], 0.001, np.inf)
-
-    member_logpdfs = _kde_logpdf_3d(
-        q_g, q_bp, q_rp, q_ge, q_bpe, q_rpe,
-        gmags[m_idx, 0], bpmags[m_idx, 0], rpmags[m_idx, 0],
-        _errs(gmags, m_idx), _errs(bpmags, m_idx), _errs(rpmags, m_idx), **kw)
-
-    if b_idx is not None:
-        background_logpdfs = _kde_logpdf_3d(
-            q_g, q_bp, q_rp, q_ge, q_bpe, q_rpe,
-            gmags[b_idx, 0], bpmags[b_idx, 0], rpmags[b_idx, 0],
-            _errs(gmags, b_idx), _errs(bpmags, b_idx), _errs(rpmags, b_idx), **kw)
+    if b_idx is None:
+        member_ld = lm_sum - np.log(m_mask.sum())
+        bg_ld     = np.zeros(len(q_idx))
     else:
-        background_logpdfs = np.zeros(q_mask.sum())
+        b_scale = b_mask.sum() / len(b_idx)
+        lb_sum = _weighted_log_sum(q_idx, b_idx, np.ones(len(b_idx)), mags, kw) + np.log(b_scale)
+        bg_ld  = lb_sum - np.log(b_mask.sum())
+        if member_mode == 'bgsub':
+            if area_ratio is None:
+                raise ValueError("member_mode='bgsub' needs area_ratio")
+            n_cont = area_ratio * b_mask.sum()
+            ls_b   = np.log(area_ratio) + lb_sum            # expected contaminant kernel sum
+            sub    = _logsubexp(lm_sum, ls_b)               # [Σ_member K − s Σ_bg K]_+
+            # Normalise by the integral of the positive part, not by the net
+            # count N_sel − n_cont: noise in the subtraction is always positive
+            # somewhere, and dividing it by a small net count inflates it.
+            # Importance-sampled at the selected stars (leave-one-out sums):
+            # ∫[f]_+ ≈ Σ_j clip(1 − s D_b(x_j) / D_m(x_j), 0, 1).
+            pos_in_q = np.searchsorted(q_idx, np.where(m_mask)[0])
+            frac = 1.0 - np.exp(np.clip(ls_b[pos_in_q] - lm_sum[pos_in_q], -50, 50))
+            n_eff = max(float(np.sum(np.clip(frac, 0.0, 1.0))), 1.0)
+            if verbose:
+                print(f'    bgsub: {m_mask.sum():,} selected, {n_cont:.1f} expected '
+                      f'contaminants; net CMD-weighted members {n_eff:.1f}')
+            # Floor at 1% of the raw (unsubtracted) member density so the log
+            # stays finite; such stars end at the 0.01 prior clip anyway.
+            floor_ld  = lm_sum - np.log(m_mask.sum()) + np.log(0.01)
+            member_ld = np.maximum(sub - np.log(n_eff), floor_ld)
+        else:
+            member_ld = lm_sum - np.log(m_mask.sum())
 
-    prior_lp_q = member_logpdfs - np.logaddexp(member_logpdfs, background_logpdfs)
-    prior_lp_q = np.clip(prior_lp_q, np.log(0.01), np.log(0.99))
-
-    prior_log_probs = np.full(len(gmags), np.log(0.5))
-    prior_log_probs[q_mask] = prior_lp_q
+    prior_log_probs[q_idx] = _ratio_to_prior(member_ld, bg_ld)
     return prior_log_probs
+
+
+def _q(mags, idx):
+    """Query-side (values, errors) tuple for _kde_logpdf_3d."""
+    g, bp, rp = mags
+    e = lambda a: np.clip(a[idx, 1], 0.001, np.inf)
+    return g[idx, 0], bp[idx, 0], rp[idx, 0], e(g), e(bp), e(rp)
+
+
+def _t(mags, idx):
+    """Training-side (values, errors) tuple for _kde_logpdf_3d."""
+    return _q(mags, idx)
 
 
 def compute_qso_photometric_prior(gmags, rpmags, bpmags,
@@ -446,3 +572,59 @@ def compute_qso_photometric_prior(gmags, rpmags, bpmags,
         q_g, q_bp, q_rp, q_ge, q_bpe, q_rpe,
         t_g, t_bp, t_rp, t_ge, t_bpe, t_rpe, **kw)
     return log_qso_photo
+
+
+def cmd_free_responsibilities(pos, y, S, gmags, eligible, spatial, profile,
+                              mu_dwarf, dwarf_int_sig, bg_model, survey_area,
+                              n_iter=50, f_init=0.05):
+    """
+    P(dwarf | position, PM, parallax) for each star, with NO photometric term.
+
+    Used as training weights for the cross-fitted CMD prior, so that no star's
+    CMD score depends on its own colour or on the CMD of stars chosen by a
+    CMD-based selection.  A two-component mixture (dwarf spatial profile ×
+    dwarf kinematics vs uniform × MW background) with fixed shape parameters;
+    only the field fraction f is fitted, by EM.
+
+    pos           : (N,2) sky offsets (deg)
+    y, S          : (N,3), (N,3,3) observations and Gaia covariances
+    eligible      : (N,) bool — stars entering the mixture
+    spatial       : dict with delta_ra/delta_dec (arcmin), pa_deg, ellipticity, a (arcmin)
+    mu_dwarf      : (3,)
+    dwarf_int_sig : (3,) intrinsic dispersion + prior uncertainty on the mean (added in quadrature)
+    Returns r (N,), zero for ineligible stars.
+    """
+    from utils import compute_elliptical_r
+    from config import GAIA_MEAN_INFLATE, PM_SYS_ERR, PARALLAX_SYS_ERR
+    idx = np.where(eligible)[0]
+    r_out = np.zeros(len(pos))
+    if len(idx) == 0:
+        return r_out
+    sys_cov = np.diag(np.array([PM_SYS_ERR, PM_SYS_ERR, PARALLAX_SYS_ERR])**2)
+    S_tot = GAIA_MEAN_INFLATE**2 * S[idx] + sys_cov[None]
+    a_deg = spatial['a'] / 60.0
+    q = 1.0 - spatial['ellipticity']
+    r_deg = compute_elliptical_r(pos[idx], spatial['delta_ra'], spatial['delta_dec'],
+                                 spatial['pa_deg'], spatial['ellipticity'], scale_deg=1.0)
+    if profile == 'sersic':
+        log_sp = -np.log(2 * np.pi) - 2 * np.log(a_deg) - np.log(q) - r_deg / a_deg
+    else:
+        log_sp = -np.log(np.pi * a_deg**2 * q) - 2 * np.log1p(r_deg**2 / a_deg**2)
+    C_d = S_tot + np.diag(np.asarray(dwarf_int_sig)**2)[None]
+    delta = y[idx] - np.asarray(mu_dwarf)[None]
+    maha = np.einsum('ni,nij,nj->n', delta, np.linalg.inv(C_d), delta)
+    ll_d = -0.5 * (3 * np.log(2 * np.pi) + np.linalg.slogdet(C_d)[1] + maha) + log_sp
+    from data import bg_logpdf_numpy
+    ll_b = bg_logpdf_numpy(bg_model, y[idx], gmags[idx], S_total=S_tot) - np.log(survey_area)
+    f = f_init
+    for _ in range(n_iter):
+        a1 = np.log(f) + ll_d
+        a0 = np.log1p(-f) + ll_b
+        r = np.exp(a1 - np.logaddexp(a1, a0))
+        f_new = float(np.clip(r.mean(), 1e-5, 1 - 1e-5))
+        if abs(f_new - f) < 1e-7:
+            f = f_new
+            break
+        f = f_new
+    r_out[idx] = r
+    return r_out
