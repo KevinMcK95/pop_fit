@@ -2298,8 +2298,13 @@ def _apply_quality_cuts_dr4(df):
     report.append(f'[not cut] unreliable_astrometry {ua.sum():,} (G<19: {(ua & (g < 19)).sum():,}, '
                   f'G 19-20: {(ua & (g >= 19) & (g < 20)).sum():,}, G>=20: {(ua & (g >= 20)).sum():,})')
     if EXCLUDE_NSS:
-        nss = df['non_single_star'].fillna(0).to_numpy(float) > 0
-        keep &= ~nss; report.append(f'non_single_star>0 (--exclude-nss) {nss.sum():,}')
+        # bits (checked on the Sculptor cone vs gaia_source.astrometry_origin, 12-02): 1 = astrometric orbit /
+        # acceleration, 2 / 4 = spectroscopic / eclipsing (DR3 convention), 8 = new in DR4, AGIS astrometry kept
+        # (resolved-pair / nss_multiplicity list, inferred) -> a neighbour indicator: logged, not cut
+        fl = df['non_single_star'].fillna(0).to_numpy(float).astype(int)
+        nss = (fl & 7) > 0
+        keep &= ~nss
+        report.append(f'non_single_star bits 1|2|4 (--exclude-nss) {nss.sum():,}; [not cut] bit 8 only {((fl & 8) > 0).sum() - ((fl & 8 > 0) & nss).sum():,}')
     cstar = corrected_bp_rp_excess_dr4(df['phot_bp_rp_excess_factor'], df['bp_rp'])
     a, b, c = _rel.cut('cstar_sigma')
     bad = np.isfinite(cstar) & (np.abs(cstar) > _rel.cut('cstar_nsigma') * (a + b * g ** c))
