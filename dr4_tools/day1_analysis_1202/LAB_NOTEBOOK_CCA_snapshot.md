@@ -428,3 +428,33 @@ dr4_day1_analysis/ngc300_outlier_check.py (1,287 members, all G > 18.2; per-star
 Added dr4_tools/day1_analysis_1202/ to branch dr4: pm_plane.py, fig12b_ngc300_gradient.py,
 fig12b_ngc300_gradient_robust.py, ngc300_outlier_check.py, QSO bundle README, and a snapshot of this notebook.
 No change to fit code. Sculptor seed 42 still running (started 11:17 ET).
+
+## 2026-12-02 14:29 ET — Leo I: member PM vs G and BP-RP
+dr4_day1_analysis/member_mag_colour_trend.py -> magcol/magcol_leo_1.{csv,png}. 1,889 members P >= 0.95 (seed 42).
+DR4 G-only slope: pmra +1.4 +- 8.0, pmdec -4.3 +- 6.4 uas/yr/mag. Joint G + colour: slope_C pmra -48 +- 19 (2.5 sigma),
+pmdec +28 +- 15 (1.9 sigma) uas/yr/mag; G and colour are correlated on the RGB; colour bins not monotonic.
+DR3 same 1,424 stars: all slopes < 2.2 sigma, errors ~3x larger. Not in the repo yet.
+
+## 2026-12-02 18:01 ET — Sculptor pass 0 seed 42 done; seeds 43-46 started
+Sculptor (runs/dr4_sculptor_s42, wall 24,234 s = 6.7 h, peak 5.07 GB): mu = (+0.1031 [+0.1008, +0.1053],
+-0.1599 [-0.1621, -0.1578]) mas/yr; k 1.062; k_1 0.026; N_dwarf 7490; 7,380 at P > 0.95. DPAC DR4 value for
+comparison only: (+0.1063, -0.1556).
+Member PM vs G / colour (magcol/magcol_sculptor.*): mu_delta G-only slope +3.5 +- 0.7 uas/yr/mag (4.8 sigma);
+brightest sixth (median G 18.4) -157.8 +- 1.1, the five fainter bins -145 to -151. DR3 same stars: +8.9 +- 1.7.
+mu_alpha* G-only slope -0.5 +- 0.9. Colour slope (joint) pmra +14 +- 6, pmdec +3 +- 4: opposite sign to the Leo I
+hint (-48 +- 19), so no consistent colour term. Cause of the mu_delta magnitude trend NOT established.
+Seeds 43-46 chain started: Leo I, NGC 300, Sculptor.
+
+## 2026-12-03 22:30 ET — pass 0 seeds 42-46 complete (all three targets); Sculptor mu_delta-vs-G checks
+Five-seed means (uas/yr; seed-to-seed sd in brackets; posterior sd per run after the semicolon):
+- Leo I: mu = (-48.5 [0.15], -170.5 [0.02]); 5.7, 4.7. k 1.068, k_1 0.040, N_dwarf 1906, P>=0.95 1889 (all seeds).
+- NGC 300: mu = (+15.5 [0.12], -28.3 [0.11]); 6.0, 5.5. k 1.161 [0.001], k_1 0.060 [0.003], N_dwarf 1311, P>=0.95 1287-1289.
+- Sculptor: mu = (+103.2 [0.08], -160.0 [0.09]); 2.4, 2.1. k 1.063 [0.003], k_1 0.024 [0.003], N_dwarf 7490, P>=0.95 7370-7380.
+Wall: Leo I ~40 min, NGC 300 ~40-56 min, Sculptor 5.2-6.0 h per seed.
+Sculptor mu_delta, faint (G >= 19) minus bright (G < 19) members (dr4_day1_analysis/sculptor_mudec_mag_checks.py):
+P>=0.95 +8.8 +- 2.1; P>=0.99 +8.1 +- 2.1; P>=0.999 +6.7 +- 2.1; four radial bins +5.4, +14.1, +5.5, +9.5 (all positive);
+RGB only (BP-RP > 0.9) +7.0 +- 2.4. Median radius bright / faint 0.165 / 0.157 deg.
+CRF4 quasars within 5 deg (6,794, gof_al < 3): mu_delta +5.9 +- 2.0 (G < 19), +5.9 +- 2.5 (19-20), +4.5 +- 4.4 (20-20.5),
+-6.5 +- 7.6 (> 20.5): no G trend; overall offset ~ +6 matches the fit's delta_pm_sys[1].
+(The 'perspective removed' row of the script uses an unverified sign convention; effect < 0.1, ignore that row.)
+DR3 regression of branch dr4 @ d6ed1b2 started (runs/regress_dr4_d6ed1b2).
